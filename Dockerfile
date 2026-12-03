@@ -5,7 +5,7 @@ FROM rust:1.88-slim AS builder
 WORKDIR /usr/src/app
 
 # Install system dependencies (for musl-based static builds, add musl-tools if needed)
-RUN apt-get update && apt-get install -y pkg-config libssl-dev build-essential ca-certificates
+RUN apt-get update && apt-get install -y pkg-config build-essential ca-certificates
 
 # Copy manifests and dependencies
 COPY Cargo.toml Cargo.lock ./
@@ -21,7 +21,7 @@ FROM debian:bookworm-slim
 WORKDIR /app
 
 # Install runtime dependencies (optional: remove if statically linked)
-RUN apt-get update && apt-get install -y libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
 # Copy binary from builder
 COPY --from=builder /usr/src/app/target/release/notification-api .

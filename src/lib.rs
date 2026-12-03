@@ -955,13 +955,27 @@ fn spawn_staleness_watcher(
     });
 }
 
+/// HTTPS client on rustls with the aws-lc-rs provider, which offers the post-quantum hybrid key
+/// exchange X25519MLKEM768 first and keeps X25519 for servers that do not support it. reqwest is
+/// built without a bundled provider, so install it before the first client.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // Keep a provider some other code installed first rather than panic.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+    Client::builder()
+}
+
 /// Serve the shared app on `0.0.0.0:$PORT` (default 3000) and watch heartbeats.
 ///
 /// This is the process the Dockerfile runs.
 pub async fn run(notify: NotifyConfig, watcher: WatcherConfig) -> std::io::Result<()> {
     let heartbeat_secret = heartbeat_secret_from_env().expect("invalid heartbeat configuration");
     let monitors = new_monitors(&watcher);
-    let client = Client::new();
+    let client = http_client_builder()
+        .build()
+        .expect("TLS client could not be built");
     info!(
         "Notification backends: {}",
         notify.backend_names().join(", ")
@@ -1172,8 +1186,21 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    #[test]
+    fn https_client_prefers_post_quantum_key_exchange() {
+        let _builder = http_client_builder();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("provider installed");
+        let groups: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
+
     fn test_client() -> Client {
-        Client::builder()
+        http_client_builder()
             .timeout(Duration::from_secs(5))
             .build()
             .expect("client")
