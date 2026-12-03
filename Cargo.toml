@@ -15,7 +15,10 @@ path = "src/main.rs"
 [dependencies]
 actix-web = "4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-reqwest = { version = "0.12.22", features = ["json"] }
+# rustls with aws-lc-rs instead of OpenSSL: X25519MLKEM768 post-quantum hybrid key exchange first,
+# X25519 fallback. Roots still come from the system store, as with OpenSSL before.
+reqwest = { version = "0.12.22", default-features = false, features = ["json", "charset", "http2", "rustls-tls-native-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dotenv = "0.15"
