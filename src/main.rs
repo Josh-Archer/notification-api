@@ -1,4 +1,4 @@
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use notification_api::{NotifyConfig, WatcherConfig};
 
 /// Shipped entrypoint. Configuration, `/healthz`, heartbeat handling, and the

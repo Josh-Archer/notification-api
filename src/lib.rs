@@ -2616,7 +2616,7 @@ mod tests {
                 .to_request(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert!(hits_of(&mock).is_empty());
         assert!(monitors.lock().unwrap()["backup"].last_alert.is_none());
     }

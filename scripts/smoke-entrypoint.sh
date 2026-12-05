@@ -637,7 +637,7 @@ if [[ -s "$FIXTURE_LOG" ]]; then
   die "rejected /fail sent a notification"
 fi
 # /fail alerts immediately: configured message, then a custom body.
-expect_code 404 GET /heartbeat/backup/fail "$BACKUP_SECRET_VALUE"
+expect_code 405 GET /heartbeat/backup/fail "$BACKUP_SECRET_VALUE"
 expect_code 200 POST /heartbeat/backup/fail "$BACKUP_SECRET_VALUE"
 # A repeat inside the debounce window is suppressed, not sent.
 expect_code 202 POST /heartbeat/backup/fail "$BACKUP_SECRET_VALUE" "suppressed_body"
