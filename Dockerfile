@@ -1,5 +1,5 @@
 # Use the official Rust image as a builder
-FROM rust:1.88-slim AS builder
+FROM rust:1.89-slim AS builder
 
 # Create app directory
 WORKDIR /usr/src/app
