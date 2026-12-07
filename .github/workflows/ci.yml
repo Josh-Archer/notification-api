@@ -42,9 +42,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Same compiler major as the image builder (Dockerfile rust:1.88).
+      # Same compiler major as the image builder (Dockerfile rust:1.89).
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88
+        uses: dtolnay/rust-toolchain@360a4e93673de6630fac2478bc9e35244b01a759 # 1.88 action pin; toolchain set below
+        with:
+          toolchain: 1.89.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
