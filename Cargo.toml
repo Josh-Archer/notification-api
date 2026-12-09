@@ -1,6 +1,6 @@
 [package]
 name = "notification-api"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Heartbeat watcher with multi-channel notifications (Pushover, ntfy)"
 
