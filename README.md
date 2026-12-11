@@ -48,6 +48,7 @@ MONITOR_CLEANARR_RECOVERY_MESSAGE="Cleanarr is back"
 
 - JSON fields: `timeout_secs`, `debounce_secs`, `outage_message`, `recovery_message`, `secret`. Precedence per field: defaults < `MONITORS_JSON` < `MONITOR_<NAME>_*`. Environment variables: `_TIMEOUT_SECS`, `_DEBOUNCE_SECS`, `_OUTAGE_MESSAGE`, `_RECOVERY_MESSAGE`, `_SECRET`. `poop` can be overridden the same way.
 - Names are case-insensitive and `-` equals `_` (`cleanarr-job` is `MONITOR_CLEANARR_JOB_*`). Allowed characters are letters, digits, `_` and `-`.
+- Blank `HEARTBEAT_TIMEOUT_SECS`/`DEBOUNCE_SECS` use the defaults.
 - A monitor that does not set a timeout or debounce inherits `HEARTBEAT_TIMEOUT_SECS` / `DEBOUNCE_SECS`. Its default messages name the monitor.
 - Each request needs `Authorization: Bearer <secret>`: the monitor's own `secret` if set, otherwise `HEARTBEAT_SECRET`.
 - A wrong or missing secret returns `401`, checked before the name is looked up, so unauthenticated callers cannot probe for names. With a valid default secret, an unknown name returns `404`; monitors are never created on demand.
