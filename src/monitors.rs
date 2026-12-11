@@ -109,9 +109,20 @@ pub fn load_monitors(
     if let Some(json) = get("MONITORS_JSON") {
         let parsed: BTreeMap<String, MonitorOverride> = serde_json::from_str(&json)
             .map_err(|err| format!("MONITORS_JSON must be an object of monitor settings: {err}"))?;
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for (raw_name, over) in parsed {
             let name = normalize_name(&raw_name)
                 .ok_or_else(|| format!("invalid monitor name '{raw_name}' in MONITORS_JSON"))?;
+            if let Some(first) = seen.insert(name.clone(), raw_name.clone()) {
+                return Err(format!(
+                    "MONITORS_JSON entries '{first}' and '{raw_name}' both normalize to monitor '{name}'"
+                ));
+            }
+            if over.secret.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!(
+                    "MONITORS_JSON secret for '{raw_name}' is blank; omit it to use HEARTBEAT_SECRET"
+                ));
+            }
             let entry = monitors
                 .entry(name.clone())
                 .or_insert_with(|| MonitorConfig::for_name(&name, timeout, debounce));
@@ -141,6 +152,9 @@ pub fn load_monitors(
         };
         if value.is_empty() {
             continue;
+        }
+        if *suffix == "_SECRET" && value.trim().is_empty() {
+            return Err(format!("{key} is blank; unset it to use HEARTBEAT_SECRET"));
         }
         let entry = monitors
             .entry(name.clone())
@@ -257,6 +271,35 @@ mod tests {
         assert!(err.contains("MONITOR_X_TIMEOUT_SECS must be a number"));
         let err = load_monitors(&vars(&[("HEARTBEAT_TIMEOUT_SECS", "nope")])).unwrap_err();
         assert!(err.contains("HEARTBEAT_TIMEOUT_SECS must be a number"));
+    }
+
+    #[test]
+    fn blank_per_monitor_secret_is_rejected_not_defaulted() {
+        // A whitespace-only secret used to be dropped, so the monitor silently
+        // accepted the (broader) HEARTBEAT_SECRET instead.
+        let err = load_monitors(&vars(&[("MONITOR_BACKUP_SECRET", "   ")])).unwrap_err();
+        assert!(err.contains("MONITOR_BACKUP_SECRET is blank"), "{err}");
+        let err =
+            load_monitors(&vars(&[("MONITORS_JSON", r#"{"backup":{"secret":" "}}"#)])).unwrap_err();
+        assert!(err.contains("secret for 'backup' is blank"), "{err}");
+        let err =
+            load_monitors(&vars(&[("MONITORS_JSON", r#"{"backup":{"secret":""}}"#)])).unwrap_err();
+        assert!(err.contains("is blank"), "{err}");
+        // Fully empty env values stay "unset" so images can ship blank defaults.
+        let m = load_monitors(&vars(&[("MONITOR_BACKUP_SECRET", "")])).unwrap();
+        assert!(!m.contains_key("backup"));
+        let m = load_monitors(&vars(&[("MONITORS_JSON", r#"{"backup":{}}"#)])).unwrap();
+        assert_eq!(m["backup"].secret, None);
+    }
+
+    #[test]
+    fn colliding_json_names_are_rejected() {
+        let err = load_monitors(&vars(&[(
+            "MONITORS_JSON",
+            r#"{"Foo-Bar":{"secret":"a"},"foo_bar":{"secret":"b"}}"#,
+        )]))
+        .unwrap_err();
+        assert!(err.contains("both normalize to monitor 'foo_bar'"), "{err}");
     }
 
     #[test]
