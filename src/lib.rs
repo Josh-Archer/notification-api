@@ -48,6 +48,8 @@ const DEFAULT_PUSHOVER_EXPIRE: u64 = 3600;
 const MAX_PUSHOVER_EXPIRE: u64 = 10800;
 const DEFAULT_NTFY_SERVER: &str = "https://ntfy.sh";
 const DEFAULT_PORT: u16 = 3000;
+/// Longest wait before retrying an outage alert that did not reach every backend.
+const MAX_RETRY_BACKOFF_SECS: u64 = 60;
 const DEFAULT_STATE_PATH: &str = "/data/heartbeat-state.json";
 
 /// Pushover credentials and the messages endpoint (overridable for tests).
@@ -319,28 +321,54 @@ async fn send_ntfy(client: &Client, ntfy: &NtfyConfig, message: &str) -> bool {
     }
 }
 
+/// Which backends have already accepted the alert currently being delivered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Delivered {
+    pushover: bool,
+    ntfy: bool,
+}
+
+impl Delivered {
+    /// True when every enabled backend has accepted the alert.
+    fn complete(self, config: &NotifyConfig) -> bool {
+        let pushover_ok = config.pushover.is_none() || self.pushover;
+        let ntfy_ok = config.ntfy.is_none() || self.ntfy;
+        (config.pushover.is_some() || config.ntfy.is_some()) && pushover_ok && ntfy_ok
+    }
+}
+
+/// Attempt `message` on every enabled backend that has not already accepted it.
+///
+/// Returns the union of `already` and the backends that accepted it now, so a
+/// caller retrying a partial failure does not re-notify the healthy backends.
+pub(crate) async fn deliver(
+    client: &Client,
+    config: &NotifyConfig,
+    message: &str,
+    already: Delivered,
+) -> Delivered {
+    let mut delivered = already;
+    if let Some(pushover) = &config.pushover {
+        if !delivered.pushover {
+            delivered.pushover = send_pushover(client, pushover, message).await;
+        }
+    }
+    if let Some(ntfy) = &config.ntfy {
+        if !delivered.ntfy {
+            delivered.ntfy = send_ntfy(client, ntfy, message).await;
+        }
+    }
+    delivered
+}
+
 /// Send `message` on every enabled backend.
 ///
 /// Every backend is attempted. The send counts as successful only when each
 /// enabled backend returns HTTP success, which is what gates the outage phase.
 pub async fn send_alert(client: &Client, config: &NotifyConfig, message: &str) -> bool {
-    let mut attempted = 0;
-    let mut failures = 0;
-
-    if let Some(pushover) = &config.pushover {
-        attempted += 1;
-        if !send_pushover(client, pushover, message).await {
-            failures += 1;
-        }
-    }
-    if let Some(ntfy) = &config.ntfy {
-        attempted += 1;
-        if !send_ntfy(client, ntfy, message).await {
-            failures += 1;
-        }
-    }
-
-    attempted > 0 && failures == 0
+    deliver(client, config, message, Delivered::default())
+        .await
+        .complete(config)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -545,6 +573,10 @@ struct MonitorState {
     last_alert: Option<Instant>,
     phase: Phase,
     epoch: Instant,
+    /// Backends that already accepted the outage alert being retried (memory only).
+    outage_delivered: Delivered,
+    /// When the last incomplete outage delivery attempt finished (memory only).
+    last_failed_attempt: Option<Instant>,
 }
 
 impl MonitorState {
@@ -555,6 +587,8 @@ impl MonitorState {
             last_alert: None,
             phase: Phase::Healthy,
             epoch,
+            outage_delivered: Delivered::default(),
+            last_failed_attempt: None,
         }
     }
 
@@ -575,6 +609,8 @@ impl MonitorState {
             // Anchor the process-relative clock at the restored heartbeat so
             // elapsed durations include time from before this process started.
             epoch: last_seen,
+            outage_delivered: Delivered::default(),
+            last_failed_attempt: None,
         }
     }
 
@@ -605,6 +641,8 @@ impl MonitorState {
         self.phase = on_outage_alert_result(self.phase, send_succeeded);
         if send_succeeded {
             self.last_alert = Some(Instant::now());
+            self.outage_delivered = Delivered::default();
+            self.last_failed_attempt = None;
         }
     }
 
@@ -612,6 +650,8 @@ impl MonitorState {
     fn record_heartbeat(&mut self) -> Alert {
         self.last_seen = Instant::now();
         self.last_alert = None;
+        self.outage_delivered = Delivered::default();
+        self.last_failed_attempt = None;
         let (next, alert) = on_heartbeat(self.phase);
         self.phase = next;
         alert
@@ -880,20 +920,33 @@ async fn poll_monitor(
     monitors: &Monitors,
     client: &Client,
 ) {
-    let decision = {
+    let (decision, already_delivered, seen_at) = {
         let states = monitors.lock().unwrap();
         let Some(mon) = states.get(name) else {
             return;
         };
+        let retry_after = Duration::from_secs(config.debounce_secs.min(MAX_RETRY_BACKOFF_SECS));
+        if mon
+            .last_failed_attempt
+            .is_some_and(|at| at.elapsed() < retry_after)
+        {
+            // A previous delivery was incomplete; do not hammer the backends
+            // every check interval.
+            return;
+        }
         let now_secs = mon.now_secs();
         let last_hb = mon.secs_since_epoch(mon.last_seen);
         let last_alert = mon.last_alert.map(|instant| mon.secs_since_epoch(instant));
-        evaluate_check(
-            now_secs,
-            last_hb,
-            last_alert,
-            config.timeout_secs,
-            config.debounce_secs,
+        (
+            evaluate_check(
+                now_secs,
+                last_hb,
+                last_alert,
+                config.timeout_secs,
+                config.debounce_secs,
+            ),
+            mon.outage_delivered,
+            mon.last_seen,
         )
     };
 
@@ -926,10 +979,19 @@ async fn poll_monitor(
                 notify.backend_names()
             );
             let alert_msg = format_outage_message(&config.outage_message, secs_since_heartbeat);
-            let sent = send_alert(client, notify, &alert_msg).await;
+            let delivered = deliver(client, notify, &alert_msg, already_delivered).await;
+            let sent = delivered.complete(notify);
             let mut states = monitors.lock().unwrap();
             if let Some(mon) = states.get_mut(name) {
                 mon.record_outage_result(sent);
+                if !sent {
+                    // Remember who already has it, and wait before retrying the rest.
+                    // A heartbeat that raced this send has already reset the tracking.
+                    if mon.last_seen == seen_at {
+                        mon.outage_delivered = delivered;
+                        mon.last_failed_attempt = Some(Instant::now());
+                    }
+                }
             }
             persist_monitors_to(state_path, &states);
             if !sent {
@@ -2075,12 +2137,109 @@ mod tests {
         poll_staleness(&notify, &watcher, &monitor, &client).await;
 
         let hits = hits_of(&mock);
-        assert_eq!(hits.len(), 4, "failed delivery retries on the next check");
+        assert_eq!(
+            hits.len(),
+            2,
+            "second check is inside the retry backoff: no resend to either backend"
+        );
         let states = monitor.lock().unwrap();
         let mon = states.get("poop").unwrap();
         assert_eq!(mon.phase, Phase::Healthy);
         assert!(mon.last_alert.is_none());
         assert!(mon.last_seen.elapsed().as_secs() >= 990);
+    }
+
+    /// Pretend the retry backoff after a failed attempt has elapsed.
+    fn expire_retry_backoff(monitor: &Monitors) {
+        let mut states = monitor.lock().unwrap();
+        let mon = states.get_mut("poop").unwrap();
+        mon.last_failed_attempt =
+            Some(Instant::now() - Duration::from_secs(MAX_RETRY_BACKOFF_SECS + 1));
+    }
+
+    #[actix_web::test]
+    async fn poll_retry_after_partial_failure_only_targets_failed_backend() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let pushover = sample_pushover(&format!("{server}/pushover"));
+        let broken = sample_notify(Some(pushover.clone()), Some(sample_ntfy(&server, "fail")));
+        let monitor = test_monitors();
+        {
+            let mut states = monitor.lock().unwrap();
+            age_heartbeat(states.get_mut("poop").unwrap(), Duration::from_secs(1000));
+        }
+        let watcher = sample_watcher();
+        let client = test_client();
+
+        poll_staleness(&broken, &watcher, &monitor, &client).await;
+        assert_eq!(hits_of(&mock).len(), 2);
+        assert!(monitor.lock().unwrap()["poop"].outage_delivered.pushover);
+
+        // Still broken after the backoff: only ntfy is retried, Pushover is not re-sent.
+        expire_retry_backoff(&monitor);
+        poll_staleness(&broken, &watcher, &monitor, &client).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2].path, "/fail");
+        assert_eq!(monitor.lock().unwrap()["poop"].phase, Phase::Healthy);
+
+        // ntfy is fixed: it alone gets the alert and the outage is recorded.
+        let fixed = sample_notify(Some(pushover), Some(sample_ntfy(&server, "ok")));
+        expire_retry_backoff(&monitor);
+        poll_staleness(&fixed, &watcher, &monitor, &client).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[3].path, "/ok");
+        assert_eq!(
+            hits.iter().filter(|hit| hit.path == "/pushover").count(),
+            1,
+            "Pushover received the outage alert exactly once"
+        );
+        let states = monitor.lock().unwrap();
+        let mon = states.get("poop").unwrap();
+        assert_eq!(mon.phase, Phase::Outage);
+        assert!(mon.last_alert.is_some());
+        assert_eq!(mon.outage_delivered, Delivered::default());
+        assert!(mon.last_failed_attempt.is_none());
+    }
+
+    #[actix_web::test]
+    async fn heartbeat_clears_partial_delivery_tracking() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let notify = sample_notify(
+            Some(sample_pushover(&format!("{server}/pushover"))),
+            Some(sample_ntfy(&server, "fail")),
+        );
+        let monitor = test_monitors();
+        {
+            let mut states = monitor.lock().unwrap();
+            age_heartbeat(states.get_mut("poop").unwrap(), Duration::from_secs(1000));
+        }
+        poll_staleness(&notify, &sample_watcher(), &monitor, &test_client()).await;
+        let mut states = monitor.lock().unwrap();
+        let mon = states.get_mut("poop").unwrap();
+        assert!(mon.outage_delivered.pushover && mon.last_failed_attempt.is_some());
+        assert_eq!(mon.record_heartbeat(), Alert::None);
+        assert_eq!(mon.outage_delivered, Delivered::default());
+        assert!(mon.last_failed_attempt.is_none());
+    }
+
+    #[test]
+    fn delivered_complete_requires_every_enabled_backend() {
+        let both = sample_notify(
+            Some(sample_pushover("http://x")),
+            Some(sample_ntfy("http://x", "t")),
+        );
+        let none = sample_notify(None, None);
+        let only = |pushover, ntfy| Delivered { pushover, ntfy };
+        assert!(!only(true, false).complete(&both));
+        assert!(!only(false, true).complete(&both));
+        assert!(only(true, true).complete(&both));
+        assert!(
+            !only(true, true).complete(&none),
+            "no backend is never success"
+        );
     }
 
     #[actix_web::test]
