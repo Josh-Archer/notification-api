@@ -1,0 +1,33 @@
+{
+  "$comment": "Desired GitHub Actions workflow execution policies (Settings > Actions > Policies) for this repo. GitHub enforces every active policy whose workflow_path matches a run; the triggering actor must be allowed by all of them. Check drift with `python3 scripts/actions_policy.py check`, apply with `python3 scripts/actions_policy.py apply` (repo admin). See docs/actions-policies.md.",
+  "actors": {
+    "Josh-Archer": { "id": 5824152, "type": "User" },
+    "archer-grok-bots": { "id": 342792179, "type": "User" }
+  },
+  "policies": [
+    {
+      "name": "Owner-only Actions execution",
+      "enforcement": "active",
+      "workflow_path": {
+        "include": [],
+        "exclude": [".github/workflows/ci.yml"]
+      },
+      "allowed_actors": ["Josh-Archer"]
+    },
+    {
+      "name": "Scoped workflow automation ci",
+      "enforcement": "active",
+      "workflow_path": {
+        "include": [".github/workflows/ci.yml"],
+        "exclude": []
+      },
+      "allowed_actors": ["Josh-Archer", "archer-grok-bots"]
+    }
+  ],
+  "expect": [
+    { "workflow": ".github/workflows/ci.yml", "actor": "archer-grok-bots", "allowed": true },
+    { "workflow": ".github/workflows/ci.yml", "actor": "Josh-Archer", "allowed": true },
+    { "workflow": ".github/workflows/docker-publish.yml", "actor": "Josh-Archer", "allowed": true },
+    { "workflow": ".github/workflows/docker-publish.yml", "actor": "archer-grok-bots", "allowed": false }
+  ]
+}
