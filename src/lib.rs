@@ -210,10 +210,16 @@ impl WatcherConfig {
 
     /// Fallible variant of [`WatcherConfig::from_env`].
     pub fn try_from_env() -> Result<Self, String> {
-        let check_interval_secs: u64 = env::var("CHECK_INTERVAL_SECS")
-            .unwrap_or_else(|_| "10".into())
-            .parse()
-            .map_err(|_| "CHECK_INTERVAL_SECS must be a number".to_string())?;
+        let check_interval_secs: u64 = match env_non_empty("CHECK_INTERVAL_SECS") {
+            Some(value) => value
+                .trim()
+                .parse()
+                .map_err(|_| "CHECK_INTERVAL_SECS must be a number".to_string())?,
+            None => 10,
+        };
+        if check_interval_secs == 0 {
+            return Err("CHECK_INTERVAL_SECS must be at least 1".to_string());
+        }
         let vars: BTreeMap<String, String> = env::vars().collect();
         Ok(Self {
             check_interval_secs,
@@ -1575,6 +1581,21 @@ mod tests {
         assert_eq!(custom.monitors["poop"].timeout_secs, 15);
         assert_eq!(custom.check_interval_secs, 2);
         assert_eq!(custom.monitors["poop"].debounce_secs, 40);
+    }
+
+    #[test]
+    fn watcher_config_check_interval_blank_and_zero() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        std::env::set_var("CHECK_INTERVAL_SECS", "");
+        assert_eq!(WatcherConfig::try_from_env().unwrap().check_interval_secs, 10);
+        std::env::set_var("CHECK_INTERVAL_SECS", "0");
+        assert_eq!(
+            WatcherConfig::try_from_env().unwrap_err(),
+            "CHECK_INTERVAL_SECS must be at least 1"
+        );
+        std::env::set_var("CHECK_INTERVAL_SECS", "abc");
+        assert!(WatcherConfig::try_from_env().is_err());
     }
 
     #[test]
