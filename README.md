@@ -30,6 +30,8 @@ The service exposes `GET|POST /heartbeat/{name}` for each configured monitor; `/
 
 Recovery fires **only** after a prior outage alert (not on ordinary heartbeats or startup). While still offline, outage alerts may repeat after `DEBOUNCE_SECS`.
 
+If an outage alert reaches only some of the enabled backends, the watcher does not record the outage yet. It retries only the backends that have not accepted it, waiting `min(DEBOUNCE_SECS, 60)` seconds between attempts, so a broken backend neither spams the healthy one nor is hit every check interval.
+
 Monitor state (last heartbeat, last outage alert, and outage phase) is saved to
 `HEARTBEAT_STATE_PATH`, which defaults to `/data/heartbeat-state.json`. Mount
 persistent storage at `/data` in container deployments to retain outage timing
