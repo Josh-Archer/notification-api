@@ -1,5 +1,5 @@
-# Use the official Rust image as a builder
-FROM rust:1.89-slim AS builder
+# Build against the same Debian release as the runtime image.
+FROM rust:1.89.0-slim-bookworm AS builder
 
 # Create app directory
 WORKDIR /usr/src/app
