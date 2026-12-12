@@ -84,7 +84,7 @@ pub fn load_monitors(
 ) -> Result<BTreeMap<String, MonitorConfig>, String> {
     let get = |key: &str| vars.get(key).filter(|v| !v.is_empty()).cloned();
     let secs = |key: &str, default: u64| -> Result<u64, String> {
-        match vars.get(key) {
+        match vars.get(key).filter(|v| !v.trim().is_empty()) {
             Some(v) => parse_secs(key, v),
             None => Ok(default),
         }
@@ -186,6 +186,17 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn blank_legacy_timing_falls_back_to_defaults() {
+        let m = load_monitors(&vars(&[
+            ("HEARTBEAT_TIMEOUT_SECS", ""),
+            ("DEBOUNCE_SECS", " "),
+        ]))
+        .unwrap();
+        assert_eq!(m["poop"].timeout_secs, 90);
+        assert_eq!(m["poop"].debounce_secs, 300);
     }
 
     #[test]
