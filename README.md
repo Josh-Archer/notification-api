@@ -14,7 +14,7 @@ It overlaps with `ntfy-pushover-forwarder` and Uptime Kuma, which remain the hom
 - `GET /healthz` reports liveness, uptime, enabled backends, and monitor counts (no names)
 - Multiple named heartbeat monitors, each with its own timeout, messages, and optional secret
 - Heartbeat watcher with **outage** and **recovery** alerts, plus an explicit `/fail` signal
-- Automated Docker builds and publishing via GitHub Actions
+- Automated Docker builds and publishing via GitHub Actions (who may trigger them: [docs/actions-policies.md](docs/actions-policies.md))
 - Versioning is managed automatically (minor version bump on push)
 - Uses [lefthook](https://github.com/evilmartians/lefthook) for Git hooks
 
