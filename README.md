@@ -28,6 +28,8 @@ The service exposes `GET|POST /heartbeat/{name}` for each configured monitor; `/
 | **Outage (explicit)** | `POST /heartbeat/{name}/fail` | The request body if non-empty (trimmed, max 500 chars), otherwise the monitor's outage message, sent immediately |
 | **Recovery** | First heartbeat after an outage alert was sent | `RECOVERY_MESSAGE` on every enabled backend |
 
+If a recovery alert cannot be delivered, the monitor stays in outage so the next heartbeat retries it.
+
 Recovery fires **only** after a prior outage alert (not on ordinary heartbeats or startup). While still offline, outage alerts may repeat after `DEBOUNCE_SECS`.
 
 Monitor state (last heartbeat, last outage alert, and outage phase) is saved to
@@ -137,6 +139,7 @@ Now, every time you push, lefthook will bump the minor version and amend your co
 | `HEARTBEAT_SECRET` | yes | — | Default secret required as `Authorization: Bearer <secret>` on heartbeat routes (monitors may override with their own secret) |
 | `HEARTBEAT_TIMEOUT_SECS` | no | `90` | Seconds without a heartbeat before outage alert (`poop` monitor; default for the others) |
 | `CHECK_INTERVAL_SECS` | no | `10` | How often to check staleness |
+| `NOTIFY_HTTP_TIMEOUT_SECS` | no | `10` | Connect and overall timeout for each Pushover/ntfy request, so a stalled backend cannot hang heartbeat/fail requests or the staleness watcher. Must be greater than 0 |
 | `DEBOUNCE_SECS` | no | `300` | Minimum gap between repeat outage alerts. Does not reset measured downtime |
 | `OUTAGE_MESSAGE` | no | `❌ Poop Monitor is offline!` | Outage text (appended with measured downtime, e.g. `(down for 100s)`) |
 | `RECOVERY_MESSAGE` | no | `✅ Poop Monitor is back online!` | Text when heartbeats resume after an outage alert |

@@ -739,7 +739,14 @@ async fn heartbeat(
     if alert == Alert::Recovery {
         info!("[{name}] Heartbeat resumed after outage; sending recovery alert.");
         if !send_alert(client.get_ref(), cfg.get_ref(), &config.recovery_message).await {
-            warn!("[{name}] Failed to send recovery alert");
+            warn!("[{name}] Failed to send recovery alert; keeping outage state so the next heartbeat retries");
+            let mut states = monitors.lock().unwrap();
+            if let Some(mon) = states.get_mut(&name) {
+                if mon.phase == Phase::Healthy {
+                    mon.phase = Phase::Outage;
+                }
+            }
+            persist_monitors(&watcher, &states);
         }
     }
 
@@ -967,13 +974,35 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
 }
 
+/// Default overall timeout for one alert delivery request, in seconds.
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 10;
+
+/// Alert delivery timeout from `NOTIFY_HTTP_TIMEOUT_SECS` (blank = default, 0 rejected).
+pub fn http_timeout_from_env() -> Result<Duration, String> {
+    let secs =
+        match env_non_empty("NOTIFY_HTTP_TIMEOUT_SECS").filter(|value| !value.trim().is_empty()) {
+            None => DEFAULT_HTTP_TIMEOUT_SECS,
+            Some(value) => value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "NOTIFY_HTTP_TIMEOUT_SECS must be a number".to_string())?,
+        };
+    if secs == 0 {
+        return Err("NOTIFY_HTTP_TIMEOUT_SECS must be greater than 0".into());
+    }
+    Ok(Duration::from_secs(secs))
+}
+
 /// Serve the shared app on `0.0.0.0:$PORT` (default 3000) and watch heartbeats.
 ///
 /// This is the process the Dockerfile runs.
 pub async fn run(notify: NotifyConfig, watcher: WatcherConfig) -> std::io::Result<()> {
     let heartbeat_secret = heartbeat_secret_from_env().expect("invalid heartbeat configuration");
     let monitors = new_monitors(&watcher);
+    let timeout = http_timeout_from_env().unwrap_or_else(|err| panic!("{err}"));
     let client = http_client_builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
         .build()
         .expect("TLS client could not be built");
     info!(
@@ -1059,6 +1088,7 @@ mod tests {
             "RECOVERY_MESSAGE",
             "HEARTBEAT_TIMEOUT_SECS",
             "CHECK_INTERVAL_SECS",
+            "NOTIFY_HTTP_TIMEOUT_SECS",
             "DEBOUNCE_SECS",
             "PORT",
             "HEARTBEAT_SECRET",
@@ -1241,6 +1271,9 @@ mod tests {
             auth,
             title,
         });
+        if path.contains("hang") {
+            time::sleep(Duration::from_secs(30)).await;
+        }
         if path.contains("fail") {
             HttpResponse::BadRequest().body("nope")
         } else {
@@ -2668,6 +2701,109 @@ mod tests {
         let states = monitors.lock().unwrap();
         assert_eq!(states["poop"].phase, Phase::Healthy);
         assert!(states["poop"].last_alert.is_none());
+    }
+
+    #[test]
+    fn http_timeout_from_env_defaults_blank_and_rejects_bad_values() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        assert_eq!(http_timeout_from_env().unwrap(), Duration::from_secs(10));
+        std::env::set_var("NOTIFY_HTTP_TIMEOUT_SECS", "  ");
+        assert_eq!(http_timeout_from_env().unwrap(), Duration::from_secs(10));
+        std::env::set_var("NOTIFY_HTTP_TIMEOUT_SECS", " 3 ");
+        assert_eq!(http_timeout_from_env().unwrap(), Duration::from_secs(3));
+        std::env::set_var("NOTIFY_HTTP_TIMEOUT_SECS", "0");
+        assert!(http_timeout_from_env()
+            .unwrap_err()
+            .contains("greater than 0"));
+        std::env::set_var("NOTIFY_HTTP_TIMEOUT_SECS", "soon");
+        assert!(http_timeout_from_env()
+            .unwrap_err()
+            .contains("must be a number"));
+    }
+
+    #[actix_web::test]
+    async fn hung_backend_times_out_instead_of_blocking_fail_signal() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = new_monitors(&two_monitor_watcher());
+        let client = http_client_builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let app = aw_test::init_service(create_app(
+            sample_notify(None, Some(sample_ntfy(&server, "hang"))),
+            two_monitor_watcher(),
+            Arc::clone(&monitors),
+            client,
+            "REPLACE_ME".into(),
+        ))
+        .await;
+        let started = Instant::now();
+        let resp = aw_test::call_service(
+            &app,
+            aw_test::TestRequest::post()
+                .uri("/heartbeat/poop/fail")
+                .insert_header(bearer("REPLACE_ME"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(monitors.lock().unwrap()["poop"].last_alert.is_none());
+    }
+
+    #[actix_web::test]
+    async fn failed_recovery_alert_is_retried_on_next_heartbeat() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = new_monitors(&two_monitor_watcher());
+        {
+            let mut states = monitors.lock().unwrap();
+            let mon = states.get_mut("poop").unwrap();
+            age_heartbeat(mon, Duration::from_secs(200));
+            mon.phase = Phase::Outage;
+        }
+        let beat = || {
+            aw_test::TestRequest::get()
+                .uri("/heartbeat/poop")
+                .insert_header(bearer("REPLACE_ME"))
+                .to_request()
+        };
+
+        let failing = two_monitor_app!(
+            sample_notify(None, Some(sample_ntfy(&server, "fail"))),
+            Arc::clone(&monitors)
+        );
+        assert!(aw_test::call_service(&failing, beat())
+            .await
+            .status()
+            .is_success());
+        assert_eq!(hits_of(&mock).len(), 1);
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
+
+        let working = two_monitor_app!(
+            sample_notify(None, Some(sample_ntfy(&server, "alerts"))),
+            Arc::clone(&monitors)
+        );
+        assert!(aw_test::call_service(&working, beat())
+            .await
+            .status()
+            .is_success());
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 2);
+        assert!(decoded_body(&hits[1].body).contains("back online"));
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Healthy);
+
+        assert!(aw_test::call_service(&working, beat())
+            .await
+            .status()
+            .is_success());
+        assert_eq!(
+            hits_of(&mock).len(),
+            2,
+            "no duplicate recovery once delivered"
+        );
     }
 
     #[actix_web::test]
