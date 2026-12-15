@@ -88,11 +88,23 @@ fn env_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.is_empty())
 }
 
+/// Like [`env_non_empty`], but trims surrounding whitespace and treats a
+/// whitespace-only value as unset. Secrets mounted from files or created with
+/// `echo` usually carry a trailing newline, which would otherwise be sent
+/// verbatim to the notification APIs.
+fn env_trimmed(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl NotifyConfig {
     /// Load from environment variables.
     ///
-    /// Empty values are treated as unset so a container can ship blank
-    /// `PUSHOVER_*` defaults and still start on ntfy alone.
+    /// Values are trimmed, and empty or whitespace-only values are treated as
+    /// unset so a container can ship blank `PUSHOVER_*` defaults and still
+    /// start on ntfy alone.
     ///
     /// - Pushover: `PUSHOVER_TOKEN` + `PUSHOVER_USER` (both required to enable).
     ///   Optional `PUSHOVER_URL` (default `https://api.pushover.net/1/messages.json`),
@@ -101,12 +113,9 @@ impl NotifyConfig {
     /// - ntfy: `NTFY_TOPIC` (required to enable). Optional `NTFY_SERVER`
     ///   (default `https://ntfy.sh`) and `NTFY_TOKEN`.
     pub fn from_env() -> Result<Self, String> {
-        let pushover = match (
-            env_non_empty("PUSHOVER_TOKEN"),
-            env_non_empty("PUSHOVER_USER"),
-        ) {
+        let pushover = match (env_trimmed("PUSHOVER_TOKEN"), env_trimmed("PUSHOVER_USER")) {
             (Some(token), Some(user)) => {
-                let priority = match env_non_empty("PUSHOVER_PRIORITY") {
+                let priority = match env_trimmed("PUSHOVER_PRIORITY") {
                     Some(val) => match val.parse::<i32>() {
                         Ok(p) if (-2..=2).contains(&p) => Some(p),
                         Ok(_) => return Err("PUSHOVER_PRIORITY must be between -2 and 2".into()),
@@ -114,7 +123,7 @@ impl NotifyConfig {
                     },
                     None => None,
                 };
-                let retry = env_non_empty("PUSHOVER_RETRY")
+                let retry = env_trimmed("PUSHOVER_RETRY")
                     .map(|value| {
                         value
                             .parse::<u64>()
@@ -123,7 +132,7 @@ impl NotifyConfig {
                     .transpose()?
                     .unwrap_or(DEFAULT_PUSHOVER_RETRY)
                     .clamp(30, MAX_PUSHOVER_EXPIRE);
-                let expire = env_non_empty("PUSHOVER_EXPIRE")
+                let expire = env_trimmed("PUSHOVER_EXPIRE")
                     .map(|value| {
                         value
                             .parse::<u64>()
@@ -136,14 +145,14 @@ impl NotifyConfig {
                 Some(PushoverConfig {
                     token,
                     user,
-                    url: env_non_empty("PUSHOVER_URL")
+                    url: env_trimmed("PUSHOVER_URL")
                         .unwrap_or_else(|| DEFAULT_PUSHOVER_URL.to_string()),
-                    title: env_non_empty("PUSHOVER_TITLE"),
+                    title: env_trimmed("PUSHOVER_TITLE"),
                     priority,
                     retry,
                     expire,
-                    sound: env_non_empty("PUSHOVER_SOUND"),
-                    device: env_non_empty("PUSHOVER_DEVICE"),
+                    sound: env_trimmed("PUSHOVER_SOUND"),
+                    device: env_trimmed("PUSHOVER_DEVICE"),
                 })
             }
             (None, None) => None,
@@ -154,13 +163,13 @@ impl NotifyConfig {
             }
         };
 
-        let ntfy = match env_non_empty("NTFY_TOPIC") {
+        let ntfy = match env_trimmed("NTFY_TOPIC") {
             Some(topic) => {
-                let server = env_non_empty("NTFY_SERVER")
+                let server = env_trimmed("NTFY_SERVER")
                     .unwrap_or_else(|| DEFAULT_NTFY_SERVER.to_string())
                     .trim_end_matches('/')
                     .to_string();
-                let token = env_non_empty("NTFY_TOKEN");
+                let token = env_trimmed("NTFY_TOKEN");
                 Some(NtfyConfig {
                     server,
                     topic,
@@ -1498,6 +1507,109 @@ mod tests {
         assert_eq!(ntfy.topic, "mytopic");
         assert_eq!(ntfy.server, "https://ntfy.example.com");
         assert_eq!(ntfy.token.as_deref(), Some("REPLACE_ME"));
+    }
+
+    #[test]
+    fn notify_config_from_env_trims_backend_values() {
+        // Secrets created with `echo` or mounted from files keep a trailing
+        // newline; it used to be posted verbatim to Pushover and broke ntfy.
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        std::env::set_var("PUSHOVER_TOKEN", "tok123\n");
+        std::env::set_var("PUSHOVER_USER", "  user456 \r\n");
+        std::env::set_var("PUSHOVER_URL", " http://127.0.0.1:9/messages.json\n");
+        std::env::set_var("PUSHOVER_TITLE", " Home \n");
+        std::env::set_var("PUSHOVER_PRIORITY", " 1\n");
+        std::env::set_var("PUSHOVER_RETRY", " 45 ");
+        std::env::set_var("PUSHOVER_EXPIRE", "120\n");
+        std::env::set_var("PUSHOVER_SOUND", " siren\n");
+        std::env::set_var("PUSHOVER_DEVICE", "phone\n");
+        std::env::set_var("NTFY_TOPIC", "alerts\n");
+        std::env::set_var("NTFY_SERVER", " https://ntfy.example.com/ \n");
+        std::env::set_var("NTFY_TOKEN", "ntfytok\n");
+
+        let cfg = NotifyConfig::from_env().expect("should load");
+        let pushover = cfg.pushover.expect("pushover enabled");
+        assert_eq!(pushover.token, "tok123");
+        assert_eq!(pushover.user, "user456");
+        assert_eq!(pushover.url, "http://127.0.0.1:9/messages.json");
+        assert_eq!(pushover.title.as_deref(), Some("Home"));
+        assert_eq!(pushover.priority, Some(1));
+        assert_eq!(pushover.retry, 45);
+        assert_eq!(pushover.expire, 120);
+        assert_eq!(pushover.sound.as_deref(), Some("siren"));
+        assert_eq!(pushover.device.as_deref(), Some("phone"));
+        let ntfy = cfg.ntfy.expect("ntfy enabled");
+        assert_eq!(ntfy.topic, "alerts");
+        assert_eq!(ntfy.server, "https://ntfy.example.com");
+        assert_eq!(ntfy.token.as_deref(), Some("ntfytok"));
+    }
+
+    #[test]
+    fn notify_config_from_env_whitespace_only_values_are_unset() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        // Whitespace-only ntfy topic must not enable ntfy with a blank topic.
+        std::env::set_var("PUSHOVER_TOKEN", "tok");
+        std::env::set_var("PUSHOVER_USER", "usr");
+        std::env::set_var("PUSHOVER_TITLE", "  ");
+        std::env::set_var("PUSHOVER_PRIORITY", " \n");
+        std::env::set_var("NTFY_TOPIC", " \n");
+        std::env::set_var("NTFY_TOKEN", " ");
+        let cfg = NotifyConfig::from_env().expect("should load");
+        assert_eq!(cfg.backend_names(), vec!["pushover"]);
+        let pushover = cfg.pushover.expect("pushover enabled");
+        assert_eq!(pushover.title, None);
+        assert_eq!(pushover.priority, None);
+
+        // Whitespace-only Pushover credentials count as unset: ntfy-only works ...
+        std::env::set_var("PUSHOVER_TOKEN", "  ");
+        std::env::set_var("PUSHOVER_USER", "\n");
+        std::env::set_var("NTFY_TOPIC", "alerts");
+        let cfg = NotifyConfig::from_env().expect("should load");
+        assert_eq!(cfg.backend_names(), vec!["ntfy"]);
+        assert_eq!(cfg.ntfy.unwrap().token, None);
+
+        // ... and a half-blank pair is still the partial-config error.
+        std::env::set_var("PUSHOVER_TOKEN", "tok");
+        assert!(NotifyConfig::from_env()
+            .unwrap_err()
+            .contains("Both PUSHOVER_TOKEN and PUSHOVER_USER"));
+
+        // Everything blank is still "no backend".
+        std::env::set_var("PUSHOVER_TOKEN", " ");
+        std::env::set_var("NTFY_TOPIC", "\t");
+        assert!(NotifyConfig::from_env()
+            .unwrap_err()
+            .contains("At least one notification backend"));
+    }
+
+    #[actix_web::test]
+    async fn send_alert_delivers_with_newline_terminated_env_credentials() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let notify = {
+            let _lock = env_lock();
+            let _clean = EnvGuard::enter();
+            std::env::set_var("PUSHOVER_TOKEN", "tok123\n");
+            std::env::set_var("PUSHOVER_USER", "user456\n");
+            std::env::set_var("PUSHOVER_URL", format!("{server}/pushover\n"));
+            std::env::set_var("NTFY_SERVER", format!("{server}\n"));
+            std::env::set_var("NTFY_TOPIC", "alerts\n");
+            std::env::set_var("NTFY_TOKEN", "ntfytok\n");
+            NotifyConfig::from_env().expect("should load")
+        };
+        assert!(send_alert(&test_client(), &notify, "synthetic-alert").await);
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "/pushover");
+        assert!(
+            hits[0].body.contains("token=tok123&user=user456&"),
+            "{}",
+            hits[0].body
+        );
+        assert_eq!(hits[1].path, "/alerts");
+        assert_eq!(hits[1].auth.as_deref(), Some("Bearer ntfytok"));
     }
 
     #[test]

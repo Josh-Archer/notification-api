@@ -151,6 +151,8 @@ Now, every time you push, lefthook will bump the minor version and amend your co
 | `HEARTBEAT_STATE_PATH` | no | `/data/heartbeat-state.json` | JSON file used to persist monitor state across restarts; mount its parent directory on persistent storage |
 | `PORT` | no | `3000` | HTTP port (`GET /healthz`, `/heartbeat/{name}`) |
 
+`PUSHOVER_*` and `NTFY_*` values are trimmed, so a secret with a trailing newline (common with `echo` or file-mounted secrets) works, and a whitespace-only value counts as unset.
+
 `GET /healthz` returns JSON: `status`, `uptime_secs`, `backends` (`pushover` and/or `ntfy`), `last_heartbeat_secs_ago` (the `poop` monitor's age, kept for compatibility), `monitors_total`, and `monitors_down` (monitors with an alerted outage or past their timeout). Monitor names are not listed because the endpoint is unauthenticated. Heartbeat routes require the `Authorization: Bearer <secret>` header; the process exits at startup if `HEARTBEAT_SECRET` is unset or blank.
 
 ### Tests
