@@ -351,3 +351,32 @@ fn shipped_binary_exits_when_a_monitor_secret_is_blank() {
         "stderr: {stderr}"
     );
 }
+
+#[test]
+fn shipped_binary_exits_when_ntfy_topic_is_a_full_url() {
+    let port = free_port();
+    let mut env = base_env(port);
+    env.push(("NTFY_TOPIC", "https://ntfy.sh/alerts".into()));
+    let owned: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut running = spawn_binary(&owned);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = try_exit(&mut running.child) {
+            break status;
+        }
+        if Instant::now() > deadline {
+            panic!("binary kept running with a full URL as NTFY_TOPIC");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = running.stderr_text();
+    assert!(
+        !status.success(),
+        "expected non-zero exit, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("NTFY_TOPIC must be"),
+        "stderr should explain the bad topic: {stderr}"
+    );
+}
