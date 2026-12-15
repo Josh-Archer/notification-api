@@ -88,6 +88,49 @@ fn env_non_empty(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.is_empty())
 }
 
+/// Longest topic name ntfy accepts.
+const MAX_NTFY_TOPIC_CHARS: usize = 64;
+
+/// Reject a backend URL that cannot be posted to, at startup rather than on
+/// the first outage. It must be an absolute `http`/`https` URL with a host
+/// and no query or fragment (the ntfy topic is appended as a path segment).
+fn validate_http_url(key: &str, value: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(value)
+        .map_err(|err| format!("{key} must be an absolute http(s) URL, got '{value}': {err}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err(format!(
+            "{key} must be an absolute http(s) URL with a host, got '{value}'"
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(format!(
+            "{key} must not contain a query string or fragment, got '{value}'"
+        ));
+    }
+    Ok(())
+}
+
+/// ntfy topics are 1-64 characters of `[-_A-Za-z0-9]`; anything else is
+/// rejected by the server (or, with `/`, posts to the wrong path).
+fn validate_ntfy_topic(topic: &str) -> Result<(), String> {
+    let valid = !topic.is_empty()
+        && topic.chars().count() <= MAX_NTFY_TOPIC_CHARS
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if valid {
+        return Ok(());
+    }
+    let hint = if topic.contains("://") || topic.contains('/') {
+        "; set NTFY_SERVER to the server URL and NTFY_TOPIC to just the topic name"
+    } else {
+        ""
+    };
+    Err(format!(
+        "NTFY_TOPIC must be 1-{MAX_NTFY_TOPIC_CHARS} characters of letters, digits, '-' or '_', got '{topic}'{hint}"
+    ))
+}
+
 impl NotifyConfig {
     /// Load from environment variables.
     ///
@@ -175,6 +218,14 @@ impl NotifyConfig {
                 "At least one notification backend is required: set PUSHOVER_TOKEN+PUSHOVER_USER and/or NTFY_TOPIC"
                     .into(),
             );
+        }
+
+        if let Some(pushover) = &pushover {
+            validate_http_url("PUSHOVER_URL", &pushover.url)?;
+        }
+        if let Some(ntfy) = &ntfy {
+            validate_http_url("NTFY_SERVER", &ntfy.server)?;
+            validate_ntfy_topic(&ntfy.topic)?;
         }
 
         Ok(Self { pushover, ntfy })
@@ -1650,6 +1701,70 @@ mod tests {
     }
 
     #[test]
+    fn notify_config_from_env_rejects_malformed_ntfy_topic() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        std::env::set_var("NTFY_TOPIC", "https://ntfy.sh/mytopic");
+        let err = NotifyConfig::from_env().unwrap_err();
+        assert!(err.contains("NTFY_TOPIC must be"), "{err}");
+        assert!(err.contains("set NTFY_SERVER to the server URL"), "{err}");
+        for bad in [
+            "my topic",
+            "a/b",
+            "alerts?x=1",
+            "caf\u{e9}",
+            &"t".repeat(65),
+        ] {
+            std::env::set_var("NTFY_TOPIC", bad);
+            let err = NotifyConfig::from_env().unwrap_err();
+            assert!(err.contains("NTFY_TOPIC must be"), "{bad}: {err}");
+        }
+        for good in ["alerts", "Home-Lab_01", &"t".repeat(64)] {
+            std::env::set_var("NTFY_TOPIC", good);
+            let cfg = NotifyConfig::from_env().expect(good);
+            assert_eq!(cfg.ntfy.unwrap().topic, good);
+        }
+    }
+
+    #[test]
+    fn notify_config_from_env_rejects_malformed_backend_urls() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        std::env::set_var("NTFY_TOPIC", "alerts");
+        for bad in [
+            "ntfy.example.com",
+            "127.0.0.1:8080",
+            "ftp://ntfy.example.com",
+            "https://",
+            "https://ntfy.example.com/?x=1",
+        ] {
+            std::env::set_var("NTFY_SERVER", bad);
+            let err = NotifyConfig::from_env().unwrap_err();
+            assert!(err.contains("NTFY_SERVER must"), "{bad}: {err}");
+        }
+        // A path prefix (ntfy behind a reverse proxy) is still fine.
+        std::env::set_var("NTFY_SERVER", "https://example.com/ntfy/");
+        let cfg = NotifyConfig::from_env().expect("path prefix allowed");
+        assert_eq!(cfg.ntfy.unwrap().server, "https://example.com/ntfy");
+        std::env::remove_var("NTFY_SERVER");
+        std::env::remove_var("NTFY_TOPIC");
+
+        std::env::set_var("PUSHOVER_TOKEN", "tok");
+        std::env::set_var("PUSHOVER_USER", "user");
+        for bad in [
+            "api.pushover.net/1/messages.json",
+            "not a url",
+            "mailto:x@y.z",
+        ] {
+            std::env::set_var("PUSHOVER_URL", bad);
+            let err = NotifyConfig::from_env().unwrap_err();
+            assert!(err.contains("PUSHOVER_URL must"), "{bad}: {err}");
+        }
+        std::env::set_var("PUSHOVER_URL", "http://127.0.0.1:9/messages.json");
+        assert!(NotifyConfig::from_env().is_ok());
+    }
+
+    #[test]
     fn notify_config_from_env_rejects_partial_pushover() {
         let _lock = env_lock();
         let _clean = EnvGuard::enter();
@@ -1683,7 +1798,10 @@ mod tests {
         let _lock = env_lock();
         let _clean = EnvGuard::enter();
         std::env::set_var("CHECK_INTERVAL_SECS", "");
-        assert_eq!(WatcherConfig::try_from_env().unwrap().check_interval_secs, 10);
+        assert_eq!(
+            WatcherConfig::try_from_env().unwrap().check_interval_secs,
+            10
+        );
         std::env::set_var("CHECK_INTERVAL_SECS", "0");
         assert_eq!(
             WatcherConfig::try_from_env().unwrap_err(),
