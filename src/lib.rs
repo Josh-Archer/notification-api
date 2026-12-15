@@ -51,6 +51,10 @@ const DEFAULT_PORT: u16 = 3000;
 /// Longest wait before retrying an outage alert that did not reach every backend.
 const MAX_RETRY_BACKOFF_SECS: u64 = 60;
 const DEFAULT_STATE_PATH: &str = "/data/heartbeat-state.json";
+/// Highest Pushover priority a recovery alert is sent with. Emergency (`2`)
+/// repeats every `PUSHOVER_RETRY` seconds until acknowledged, which is only
+/// right for an outage, not for "back online".
+const MAX_RECOVERY_PUSHOVER_PRIORITY: i32 = 1;
 
 /// Pushover credentials and the messages endpoint (overridable for tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +182,19 @@ impl NotifyConfig {
         }
 
         Ok(Self { pushover, ntfy })
+    }
+
+    /// Settings for a recovery alert: the configured Pushover priority capped
+    /// at high (`1`), so `PUSHOVER_PRIORITY=2` never sends "back online" as an
+    /// emergency that must be acknowledged. Lower priorities are unchanged.
+    pub fn for_recovery(&self) -> Self {
+        let mut config = self.clone();
+        if let Some(pushover) = config.pushover.as_mut() {
+            pushover.priority = pushover
+                .priority
+                .map(|priority| priority.min(MAX_RECOVERY_PUSHOVER_PRIORITY));
+        }
+        config
     }
 
     /// Names of enabled backends (for health / logging).
@@ -784,7 +801,8 @@ async fn heartbeat(
 
     if alert == Alert::Recovery {
         info!("[{name}] Heartbeat resumed after outage; sending recovery alert.");
-        if !send_alert(client.get_ref(), cfg.get_ref(), &config.recovery_message).await {
+        let recovery_cfg = cfg.for_recovery();
+        if !send_alert(client.get_ref(), &recovery_cfg, &config.recovery_message).await {
             warn!("[{name}] Failed to send recovery alert; keeping outage state so the next heartbeat retries");
             let mut states = monitors.lock().unwrap();
             if let Some(mon) = states.get_mut(&name) {
@@ -2984,6 +3002,92 @@ mod tests {
             2,
             "no duplicate recovery once delivered"
         );
+    }
+
+    #[test]
+    fn for_recovery_caps_only_emergency_pushover_priority() {
+        let base = sample_pushover("http://127.0.0.1:1/pushover");
+        for (configured, expected) in [
+            (Some(2), Some(1)),
+            (Some(1), Some(1)),
+            (Some(0), Some(0)),
+            (Some(-2), Some(-2)),
+            (None, None),
+        ] {
+            let mut pushover = base.clone();
+            pushover.priority = configured;
+            let ntfy = sample_ntfy("http://127.0.0.1:1", "alerts");
+            let notify = sample_notify(Some(pushover), Some(ntfy.clone()));
+            let recovery = notify.for_recovery();
+            let got = recovery.pushover.as_ref().unwrap();
+            assert_eq!(got.priority, expected, "configured {configured:?}");
+            assert_eq!(got.retry, base.retry);
+            assert_eq!(got.expire, base.expire);
+            assert_eq!(recovery.ntfy, Some(ntfy));
+            // The outage configuration itself is untouched.
+            assert_eq!(notify.pushover.unwrap().priority, configured);
+        }
+        let ntfy_only = sample_notify(None, Some(sample_ntfy("http://127.0.0.1:1", "a")));
+        assert_eq!(ntfy_only.for_recovery(), ntfy_only);
+    }
+
+    #[actix_web::test]
+    async fn emergency_priority_recovery_is_capped_and_outage_keeps_it() {
+        // PUSHOVER_PRIORITY=2 must not turn "back online" into an emergency that
+        // Pushover repeats every PUSHOVER_RETRY seconds until acknowledged.
+        let mock = spawn_mock().await;
+        let mut pushover = sample_pushover(&format!("http://127.0.0.1:{}/pushover", mock.port));
+        pushover.priority = Some(2);
+        let notify = sample_notify(Some(pushover), None);
+        let monitors = new_monitors(&two_monitor_watcher());
+        {
+            let mut states = monitors.lock().unwrap();
+            age_heartbeat(states.get_mut("poop").unwrap(), Duration::from_secs(200));
+        }
+
+        poll_staleness(&notify, &two_monitor_watcher(), &monitors, &test_client()).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 1);
+        assert!(decoded_body(&hits[0].body).contains("offline"));
+        assert!(hits[0].body.contains("priority=2"), "{}", hits[0].body);
+        assert!(hits[0].body.contains("retry=60"));
+        assert!(hits[0].body.contains("expire=3600"));
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
+
+        let app = two_monitor_app!(notify.clone(), Arc::clone(&monitors));
+        let resp = aw_test::call_service(
+            &app,
+            aw_test::TestRequest::get()
+                .uri("/heartbeat/poop")
+                .insert_header(bearer("REPLACE_ME"))
+                .to_request(),
+        )
+        .await;
+        assert!(resp.status().is_success());
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 2);
+        let recovery = &hits[1].body;
+        assert!(decoded_body(recovery).contains("back online"));
+        assert!(recovery.contains("priority=1"), "{recovery}");
+        assert!(!recovery.contains("priority=2"), "{recovery}");
+        assert!(!recovery.contains("retry="), "{recovery}");
+        assert!(!recovery.contains("expire="), "{recovery}");
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Healthy);
+
+        // /fail is an outage signal and keeps emergency priority.
+        let resp = aw_test::call_service(
+            &app,
+            aw_test::TestRequest::post()
+                .uri("/heartbeat/poop/fail")
+                .insert_header(bearer("REPLACE_ME"))
+                .to_request(),
+        )
+        .await;
+        assert!(resp.status().is_success());
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 3);
+        assert!(hits[2].body.contains("priority=2"), "{}", hits[2].body);
+        assert!(hits[2].body.contains("retry=60"));
     }
 
     #[actix_web::test]
