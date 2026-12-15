@@ -705,6 +705,23 @@ pub async fn healthz(
 /// Longest `/fail` body used as the alert message, in characters.
 const MAX_FAIL_MESSAGE_CHARS: usize = 500;
 
+/// Extract the credentials from an `Authorization: Bearer <token>` value.
+///
+/// RFC 9110 11.1: the auth-scheme is case-insensitive, and 11.4 allows one or
+/// more spaces before the credentials. Anything else (other schemes, missing
+/// or empty token, extra words) yields `None`.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_start_matches(' ').trim_end();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(token)
+}
+
 /// Check the bearer secret, then resolve the path name to its configuration.
 ///
 /// Authentication comes first so an unauthenticated caller cannot tell
@@ -727,7 +744,7 @@ fn authorize<'a>(
         .headers()
         .get(actix_web::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(bearer_token)
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(secret.as_bytes())));
     if !authorized {
         return Err(HttpResponse::Unauthorized().finish());
@@ -2448,6 +2465,64 @@ mod tests {
         assert_eq!(mon.last_seen, last_seen);
         assert_eq!(mon.phase, Phase::Outage);
         assert!(hits_of(&mock).is_empty());
+    }
+
+    #[actix_web::test]
+    async fn heartbeat_bearer_scheme_is_case_insensitive() {
+        // RFC 9110 11.1: the auth-scheme is case-insensitive; 11.4 allows 1*SP.
+        let notify = sample_notify(None, None);
+        let monitor = test_monitors();
+        let app = shipped_app!(notify, monitor, "trimmed-secret");
+
+        for authorization in [
+            "Bearer trimmed-secret",
+            "bearer trimmed-secret",
+            "BEARER trimmed-secret",
+            "bEaReR trimmed-secret",
+            "Bearer  trimmed-secret",
+        ] {
+            let response = aw_test::call_service(
+                &app,
+                aw_test::TestRequest::get()
+                    .uri("/heartbeat/poop")
+                    .insert_header((actix_web::http::header::AUTHORIZATION, authorization))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{authorization:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn heartbeat_rejects_malformed_or_foreign_authorization() {
+        let notify = sample_notify(None, None);
+        let monitor = test_monitors();
+        let app = shipped_app!(notify, monitor, "trimmed-secret");
+
+        for authorization in [
+            "trimmed-secret",
+            "Bearer",
+            "Bearer ",
+            "Bearertrimmed-secret",
+            "Basic trimmed-secret",
+            "Bearers trimmed-secret",
+            "bearer wrong-secret",
+            "Bearer trimmed-secret extra",
+        ] {
+            let response = aw_test::call_service(
+                &app,
+                aw_test::TestRequest::get()
+                    .uri("/heartbeat/poop")
+                    .insert_header((actix_web::http::header::AUTHORIZATION, authorization))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{authorization:?}"
+            );
+        }
     }
 
     #[actix_web::test]
