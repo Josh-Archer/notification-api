@@ -235,11 +235,19 @@ impl WatcherConfig {
     }
 }
 
-fn port_from_env() -> u16 {
-    match env_non_empty("PORT") {
-        Some(value) => value.parse().expect("PORT must be a number"),
+/// Listening port from `PORT` (blank = default 3000, valid range 1..=65535).
+pub fn port_from_env() -> Result<u16, String> {
+    let port = match env_non_empty("PORT").filter(|value| !value.trim().is_empty()) {
         None => DEFAULT_PORT,
+        Some(value) => value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "PORT must be a number between 1 and 65535".to_string())?,
+    };
+    if port == 0 {
+        return Err("PORT must be a number between 1 and 65535".into());
     }
+    Ok(port)
 }
 
 fn heartbeat_secret_from_env() -> Result<String, String> {
@@ -1066,6 +1074,8 @@ pub fn http_timeout_from_env() -> Result<Duration, String> {
 /// This is the process the Dockerfile runs.
 pub async fn run(notify: NotifyConfig, watcher: WatcherConfig) -> std::io::Result<()> {
     let heartbeat_secret = heartbeat_secret_from_env().expect("invalid heartbeat configuration");
+    let port = port_from_env()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let monitors = new_monitors(&watcher);
     let timeout = http_timeout_from_env().unwrap_or_else(|err| panic!("{err}"));
     let client = http_client_builder()
@@ -1093,7 +1103,6 @@ pub async fn run(notify: NotifyConfig, watcher: WatcherConfig) -> std::io::Resul
         client.clone(),
     );
 
-    let port = port_from_env();
     info!("Listening on 0.0.0.0:{}", port);
     HttpServer::new(move || {
         create_app(
@@ -1683,7 +1692,10 @@ mod tests {
         let _lock = env_lock();
         let _clean = EnvGuard::enter();
         std::env::set_var("CHECK_INTERVAL_SECS", "");
-        assert_eq!(WatcherConfig::try_from_env().unwrap().check_interval_secs, 10);
+        assert_eq!(
+            WatcherConfig::try_from_env().unwrap().check_interval_secs,
+            10
+        );
         std::env::set_var("CHECK_INTERVAL_SECS", "0");
         assert_eq!(
             WatcherConfig::try_from_env().unwrap_err(),
@@ -2900,6 +2912,32 @@ mod tests {
         assert!(http_timeout_from_env()
             .unwrap_err()
             .contains("must be a number"));
+    }
+
+    #[test]
+    fn port_from_env_trims_defaults_blank_and_validates_range() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+
+        assert_eq!(port_from_env().unwrap(), 3000);
+
+        std::env::set_var("PORT", "");
+        assert_eq!(port_from_env().unwrap(), 3000);
+
+        std::env::set_var("PORT", "   \t\n ");
+        assert_eq!(port_from_env().unwrap(), 3000);
+
+        std::env::set_var("PORT", " 8080 ");
+        assert_eq!(port_from_env().unwrap(), 8080);
+
+        for bad in ["abc", "0", "70000"] {
+            std::env::set_var("PORT", bad);
+            let err = port_from_env().unwrap_err();
+            assert!(
+                err.contains("1 and 65535"),
+                "expected range error for PORT={bad:?}, got: {err}"
+            );
+        }
     }
 
     #[actix_web::test]
