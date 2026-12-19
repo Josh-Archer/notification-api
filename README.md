@@ -52,7 +52,7 @@ MONITOR_CLEANARR_RECOVERY_MESSAGE="Cleanarr is back"
 
 - JSON fields: `timeout_secs`, `debounce_secs`, `outage_message`, `recovery_message`, `secret`. Precedence per field: defaults < `MONITORS_JSON` < `MONITOR_<NAME>_*`. Environment variables: `_TIMEOUT_SECS`, `_DEBOUNCE_SECS`, `_OUTAGE_MESSAGE`, `_RECOVERY_MESSAGE`, `_SECRET`. `poop` can be overridden the same way.
 - Names are case-insensitive and `-` equals `_` (`cleanarr-job` is `MONITOR_CLEANARR_JOB_*`). Allowed characters are letters, digits, `_` and `-`.
-- Blank `HEARTBEAT_TIMEOUT_SECS`/`DEBOUNCE_SECS` use the defaults.
+- Blank `HEARTBEAT_TIMEOUT_SECS`/`DEBOUNCE_SECS` use the defaults. Every timeout and debounce (global, `MONITOR_<NAME>_*` or `MONITORS_JSON`) must be at least `1`. The process exits at startup on `0`, which would otherwise flap outage/recovery on every heartbeat or re-send the outage alert on every check.
 - A monitor that does not set a timeout or debounce inherits `HEARTBEAT_TIMEOUT_SECS` / `DEBOUNCE_SECS`. Its default messages name the monitor.
 - Each request needs `Authorization: Bearer <secret>`: the monitor's own `secret` if set, otherwise `HEARTBEAT_SECRET`.
 - A wrong or missing secret returns `401`, checked before the name is looked up, so unauthenticated callers cannot probe for names. With a valid default secret, an unknown name returns `404`; monitors are never created on demand.
@@ -140,10 +140,10 @@ Now, every time you push, lefthook will bump the minor version and amend your co
 | `NTFY_SERVER` | no | `https://ntfy.sh` | ntfy base URL, no trailing slash required |
 | `NTFY_TOKEN` | no | — | Optional ntfy bearer token |
 | `HEARTBEAT_SECRET` | yes | — | Default secret required as `Authorization: Bearer <secret>` on heartbeat routes (monitors may override with their own secret) |
-| `HEARTBEAT_TIMEOUT_SECS` | no | `90` | Seconds without a heartbeat before outage alert (`poop` monitor; default for the others) |
+| `HEARTBEAT_TIMEOUT_SECS` | no | `90` | Seconds without a heartbeat before outage alert (`poop` monitor; default for the others). Must be at least 1 |
 | `CHECK_INTERVAL_SECS` | no | `10` | How often to check staleness |
 | `NOTIFY_HTTP_TIMEOUT_SECS` | no | `10` | Connect and overall timeout for each Pushover/ntfy request, so a stalled backend cannot hang heartbeat/fail requests or the staleness watcher. Must be greater than 0 |
-| `DEBOUNCE_SECS` | no | `300` | Minimum gap between repeat outage alerts. Does not reset measured downtime |
+| `DEBOUNCE_SECS` | no | `300` | Minimum gap between repeat outage alerts. Does not reset measured downtime. Must be at least 1 |
 | `OUTAGE_MESSAGE` | no | `❌ Poop Monitor is offline!` | Outage text (appended with measured downtime, e.g. `(down for 100s)`) |
 | `RECOVERY_MESSAGE` | no | `✅ Poop Monitor is back online!` | Text when heartbeats resume after an outage alert |
 | `MONITORS_JSON` | no | — | JSON object of extra monitors, see [Named monitors](#named-monitors) |

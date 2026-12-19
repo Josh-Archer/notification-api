@@ -68,11 +68,18 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
+/// Parse a timeout/debounce value. Zero is rejected: a zero timeout marks the
+/// monitor down a second after every heartbeat, and a zero debounce re-sends
+/// the outage alert (and retries failed backends) on every check.
 fn parse_secs(key: &str, value: &str) -> Result<u64, String> {
-    value
+    let secs: u64 = value
         .trim()
         .parse()
-        .map_err(|_| format!("{key} must be a number"))
+        .map_err(|_| format!("{key} must be a number"))?;
+    if secs == 0 {
+        return Err(format!("{key} must be at least 1"));
+    }
+    Ok(secs)
 }
 
 /// Build the monitor table from environment-style variables.
@@ -122,6 +129,16 @@ pub fn load_monitors(
                 return Err(format!(
                     "MONITORS_JSON secret for '{raw_name}' is blank; omit it to use HEARTBEAT_SECRET"
                 ));
+            }
+            for (field, value) in [
+                ("timeout_secs", over.timeout_secs),
+                ("debounce_secs", over.debounce_secs),
+            ] {
+                if value == Some(0) {
+                    return Err(format!(
+                        "MONITORS_JSON {field} for '{raw_name}' must be at least 1"
+                    ));
+                }
             }
             let entry = monitors
                 .entry(name.clone())
@@ -311,6 +328,45 @@ mod tests {
         )]))
         .unwrap_err();
         assert!(err.contains("both normalize to monitor 'foo_bar'"), "{err}");
+    }
+
+    #[test]
+    fn zero_timeout_or_debounce_is_rejected_everywhere() {
+        for key in [
+            "HEARTBEAT_TIMEOUT_SECS",
+            "DEBOUNCE_SECS",
+            "MONITOR_BACKUP_TIMEOUT_SECS",
+            "MONITOR_BACKUP_DEBOUNCE_SECS",
+            "MONITOR_POOP_DEBOUNCE_SECS",
+        ] {
+            for zero in ["0", " 0 ", "00"] {
+                let err = load_monitors(&vars(&[(key, zero)])).unwrap_err();
+                assert_eq!(err, format!("{key} must be at least 1"));
+            }
+        }
+        for field in ["timeout_secs", "debounce_secs"] {
+            let json = format!(r#"{{"Backup":{{"{field}":0}}}}"#);
+            let err = load_monitors(&vars(&[("MONITORS_JSON", &json)])).unwrap_err();
+            assert_eq!(
+                err,
+                format!("MONITORS_JSON {field} for 'Backup' must be at least 1")
+            );
+        }
+        // 1 is the smallest accepted value.
+        let m = load_monitors(&vars(&[
+            ("HEARTBEAT_TIMEOUT_SECS", "1"),
+            ("DEBOUNCE_SECS", "1"),
+            (
+                "MONITORS_JSON",
+                r#"{"backup":{"timeout_secs":1,"debounce_secs":1}}"#,
+            ),
+        ]))
+        .unwrap();
+        assert_eq!((m["poop"].timeout_secs, m["poop"].debounce_secs), (1, 1));
+        assert_eq!(
+            (m["backup"].timeout_secs, m["backup"].debounce_secs),
+            (1, 1)
+        );
     }
 
     #[test]
