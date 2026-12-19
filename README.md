@@ -28,7 +28,7 @@ The service exposes `GET|POST /heartbeat/{name}` for each configured monitor; `/
 | **Outage (explicit)** | `POST /heartbeat/{name}/fail` | The request body if non-empty (trimmed, max 500 chars), otherwise the monitor's outage message, sent immediately |
 | **Recovery** | First heartbeat after an outage alert was sent | `RECOVERY_MESSAGE` on every enabled backend |
 
-If a recovery alert cannot be delivered, the monitor stays in outage so the next heartbeat retries it.
+If a recovery alert does not reach every enabled backend, the monitor stays in outage. Retries go only to the backends that have not accepted it, so a healthy backend gets "back online" once. The next heartbeat retries it, and so does the watcher, at most once every `min(DEBOUNCE_SECS, 60)` seconds while heartbeats stay fresh, so a long-interval monitor does not wait for its next ping. If the monitor goes stale again first, a new outage alert replaces the pending recovery. Which backends already have a pending recovery is kept in memory only: after a restart, the next heartbeat sends the recovery to every backend.
 
 Recovery fires **only** after a prior outage alert (not on ordinary heartbeats or startup). While still offline, outage alerts may repeat after `DEBOUNCE_SECS`.
 

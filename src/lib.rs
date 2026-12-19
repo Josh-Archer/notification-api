@@ -600,6 +600,11 @@ struct MonitorState {
     outage_delivered: Delivered,
     /// When the last incomplete outage delivery attempt finished (memory only).
     last_failed_attempt: Option<Instant>,
+    /// `Some` while a recovery alert is owed after an incomplete delivery: the
+    /// backends that already accepted it (memory only).
+    recovery_pending: Option<Delivered>,
+    /// When the last incomplete recovery delivery attempt finished (memory only).
+    last_failed_recovery: Option<Instant>,
 }
 
 impl MonitorState {
@@ -612,6 +617,8 @@ impl MonitorState {
             epoch,
             outage_delivered: Delivered::default(),
             last_failed_attempt: None,
+            recovery_pending: None,
+            last_failed_recovery: None,
         }
     }
 
@@ -634,6 +641,8 @@ impl MonitorState {
             epoch: last_seen,
             outage_delivered: Delivered::default(),
             last_failed_attempt: None,
+            recovery_pending: None,
+            last_failed_recovery: None,
         }
     }
 
@@ -666,7 +675,36 @@ impl MonitorState {
             self.last_alert = Some(Instant::now());
             self.outage_delivered = Delivered::default();
             self.last_failed_attempt = None;
+            self.clear_pending_recovery();
         }
+    }
+
+    /// Forget an owed recovery alert (it was delivered, or a newer outage
+    /// alert supersedes it).
+    fn clear_pending_recovery(&mut self) {
+        self.recovery_pending = None;
+        self.last_failed_recovery = None;
+    }
+
+    /// Record the outcome of a recovery alert attempt. `delivered` already
+    /// includes the backends that accepted it on earlier attempts.
+    ///
+    /// When some backend has not accepted it, the monitor goes back to
+    /// `Outage` and remembers who already has it, so the next heartbeat or
+    /// watcher retry only targets the rest. Returns whether it is complete.
+    fn record_recovery_result(&mut self, delivered: Delivered, config: &NotifyConfig) -> bool {
+        if delivered.complete(config) {
+            self.clear_pending_recovery();
+            return true;
+        }
+        // An outage alert sent while this recovery was in flight (e.g. `/fail`)
+        // is newer news than the recovery; do not resurrect it.
+        if self.last_alert.is_none() {
+            self.phase = Phase::Outage;
+            self.recovery_pending = Some(delivered);
+            self.last_failed_recovery = Some(Instant::now());
+        }
+        false
     }
 
     /// Record incoming heartbeat: updates last_seen, clears last_alert, and transitions phase.
@@ -767,7 +805,7 @@ async fn heartbeat(
         Err(response) => return response,
     };
 
-    let alert = {
+    let (alert, recovery_already) = {
         let mut states = monitors.lock().unwrap();
         let Some(mon) = states.get_mut(&name) else {
             return HttpResponse::NotFound().finish();
@@ -777,6 +815,7 @@ async fn heartbeat(
         let prev_secs = mon.secs_since_epoch(mon.last_seen);
         let in_outage = mon.phase == Phase::Outage;
         let decision = evaluate_heartbeat(now_secs, prev_secs, in_outage, config.timeout_secs);
+        let recovery_already = mon.recovery_pending.unwrap_or_default();
         let alert = mon.record_heartbeat();
 
         match decision {
@@ -796,22 +835,26 @@ async fn heartbeat(
             }
         }
         persist_monitors(&watcher, &states);
-        alert
+        (alert, recovery_already)
     };
 
     if alert == Alert::Recovery {
         info!("[{name}] Heartbeat resumed after outage; sending recovery alert.");
         let recovery_cfg = cfg.for_recovery();
-        if !send_alert(client.get_ref(), &recovery_cfg, &config.recovery_message).await {
-            warn!("[{name}] Failed to send recovery alert; keeping outage state so the next heartbeat retries");
-            let mut states = monitors.lock().unwrap();
-            if let Some(mon) = states.get_mut(&name) {
-                if mon.phase == Phase::Healthy {
-                    mon.phase = Phase::Outage;
-                }
+        let delivered = deliver(
+            client.get_ref(),
+            &recovery_cfg,
+            &config.recovery_message,
+            recovery_already,
+        )
+        .await;
+        let mut states = monitors.lock().unwrap();
+        if let Some(mon) = states.get_mut(&name) {
+            if !mon.record_recovery_result(delivered, &recovery_cfg) {
+                warn!("[{name}] Recovery alert did not reach every backend; keeping outage state so it is retried");
             }
-            persist_monitors(&watcher, &states);
         }
+        persist_monitors(&watcher, &states);
     }
 
     HttpResponse::Ok().body("OK")
@@ -951,6 +994,9 @@ async fn poll_monitor(
     monitors: &Monitors,
     client: &Client,
 ) {
+    if retry_pending_recovery(name, config, notify, state_path, monitors, client).await {
+        return;
+    }
     let (decision, already_delivered, seen_at) = {
         let states = monitors.lock().unwrap();
         let Some(mon) = states.get(name) else {
@@ -1014,6 +1060,8 @@ async fn poll_monitor(
             let sent = delivered.complete(notify);
             let mut states = monitors.lock().unwrap();
             if let Some(mon) = states.get_mut(name) {
+                // A new outage alert supersedes any recovery still owed.
+                mon.clear_pending_recovery();
                 mon.record_outage_result(sent);
                 if !sent {
                     // Remember who already has it, and wait before retrying the rest.
@@ -1032,6 +1080,55 @@ async fn poll_monitor(
             }
         }
     }
+}
+
+/// Retry a recovery alert that an earlier heartbeat could not deliver to every
+/// backend, so a long-interval monitor does not wait for its next ping.
+///
+/// Only runs while heartbeats are still fresh (a stale monitor gets a new
+/// outage alert instead), at most once per `min(debounce_secs, 60)` seconds,
+/// and only to backends that have not accepted it. Returns `true` when an
+/// attempt was made this pass.
+async fn retry_pending_recovery(
+    name: &str,
+    config: &MonitorConfig,
+    notify: &NotifyConfig,
+    state_path: Option<&std::path::Path>,
+    monitors: &Monitors,
+    client: &Client,
+) -> bool {
+    let already = {
+        let mut states = monitors.lock().unwrap();
+        let Some(mon) = states.get_mut(name) else {
+            return false;
+        };
+        let Some(already) = mon.recovery_pending else {
+            return false;
+        };
+        let retry_after = Duration::from_secs(config.debounce_secs.min(MAX_RETRY_BACKOFF_SECS));
+        let fresh = mon.last_seen.elapsed().as_secs() <= config.timeout_secs;
+        let backed_off = mon
+            .last_failed_recovery
+            .is_none_or(|at| at.elapsed() >= retry_after);
+        if mon.phase != Phase::Outage || mon.last_alert.is_some() || !fresh || !backed_off {
+            return false;
+        }
+        // Claim it so a heartbeat arriving during the send does not send it too.
+        mon.phase = Phase::Healthy;
+        already
+    };
+
+    info!("[{name}] Retrying recovery alert that did not reach every backend.");
+    let recovery_notify = notify.for_recovery();
+    let delivered = deliver(client, &recovery_notify, &config.recovery_message, already).await;
+    let mut states = monitors.lock().unwrap();
+    if let Some(mon) = states.get_mut(name) {
+        if !mon.record_recovery_result(delivered, &recovery_notify) {
+            warn!("[{name}] Recovery alert retry still incomplete; will retry");
+        }
+    }
+    persist_monitors_to(state_path, &states);
+    true
 }
 
 fn spawn_staleness_watcher(
@@ -3126,5 +3223,180 @@ mod tests {
         let hits = hits_of(&mock);
         assert_eq!(hits.len(), 2, "poop is debounced; backup alerts");
         assert!(hits[1].body.starts_with("BACKUP_DOWN"));
+    }
+    /// `poop` in `Outage` with an old heartbeat, plus an app on Pushover (ok) + ntfy (`ntfy_topic`).
+    fn outage_monitors() -> Arc<Monitors> {
+        let monitors = new_monitors(&two_monitor_watcher());
+        {
+            let mut states = monitors.lock().unwrap();
+            let mon = states.get_mut("poop").unwrap();
+            age_heartbeat(mon, Duration::from_secs(200));
+            mon.phase = Phase::Outage;
+        }
+        monitors
+    }
+
+    fn poop_beat() -> aw_test::TestRequest {
+        aw_test::TestRequest::get()
+            .uri("/heartbeat/poop")
+            .insert_header(bearer("REPLACE_ME"))
+    }
+
+    fn pushover_hits(mock: &MockServer) -> usize {
+        hits_of(mock)
+            .iter()
+            .filter(|hit| hit.path == "/pushover")
+            .count()
+    }
+
+    fn expire_recovery_backoff(monitors: &Monitors) {
+        let mut states = monitors.lock().unwrap();
+        let mon = states.get_mut("poop").unwrap();
+        mon.last_failed_recovery =
+            Some(Instant::now() - Duration::from_secs(MAX_RETRY_BACKOFF_SECS + 1));
+    }
+
+    #[actix_web::test]
+    async fn partial_recovery_failure_does_not_repeat_on_healthy_backend() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = outage_monitors();
+        let pushover = sample_pushover(&format!("{server}/pushover"));
+        let broken = two_monitor_app!(
+            sample_notify(Some(pushover.clone()), Some(sample_ntfy(&server, "fail"))),
+            Arc::clone(&monitors)
+        );
+        for _ in 0..3 {
+            assert!(aw_test::call_service(&broken, poop_beat().to_request())
+                .await
+                .status()
+                .is_success());
+        }
+        assert_eq!(pushover_hits(&mock), 1, "Pushover gets the recovery once");
+        assert_eq!(
+            hits_of(&mock).iter().filter(|h| h.path == "/fail").count(),
+            3,
+            "the failing backend is retried on each heartbeat"
+        );
+        {
+            let states = monitors.lock().unwrap();
+            let mon = &states["poop"];
+            assert_eq!(mon.phase, Phase::Outage);
+            assert!(mon.recovery_pending.is_some_and(|d| d.pushover && !d.ntfy));
+        }
+
+        // ntfy is fixed: only it receives the recovery, and the monitor is healthy.
+        let fixed = two_monitor_app!(
+            sample_notify(Some(pushover), Some(sample_ntfy(&server, "ok"))),
+            Arc::clone(&monitors)
+        );
+        assert!(aw_test::call_service(&fixed, poop_beat().to_request())
+            .await
+            .status()
+            .is_success());
+        let hits = hits_of(&mock);
+        assert_eq!(hits.last().unwrap().path, "/ok");
+        assert!(decoded_body(&hits.last().unwrap().body).contains("back online"));
+        assert_eq!(pushover_hits(&mock), 1);
+        let states = monitors.lock().unwrap();
+        assert_eq!(states["poop"].phase, Phase::Healthy);
+        assert!(states["poop"].recovery_pending.is_none());
+        assert!(states["poop"].last_failed_recovery.is_none());
+    }
+
+    #[actix_web::test]
+    async fn watcher_retries_pending_recovery_after_backoff_on_failed_backend_only() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = outage_monitors();
+        let watcher = two_monitor_watcher();
+        let client = test_client();
+        let pushover = sample_pushover(&format!("{server}/pushover"));
+        let broken = sample_notify(Some(pushover.clone()), Some(sample_ntfy(&server, "fail")));
+        let app = two_monitor_app!(broken.clone(), Arc::clone(&monitors));
+        aw_test::call_service(&app, poop_beat().to_request()).await;
+        assert_eq!(hits_of(&mock).len(), 2);
+
+        // Inside the backoff: the watcher does not retry.
+        poll_staleness(&broken, &watcher, &monitors, &client).await;
+        assert_eq!(hits_of(&mock).len(), 2);
+
+        // After the backoff, still broken: only ntfy is retried.
+        expire_recovery_backoff(&monitors);
+        poll_staleness(&broken, &watcher, &monitors, &client).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2].path, "/fail");
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
+
+        // Fixed: the watcher completes the recovery without another heartbeat.
+        let fixed = sample_notify(Some(pushover), Some(sample_ntfy(&server, "ok")));
+        expire_recovery_backoff(&monitors);
+        poll_staleness(&fixed, &watcher, &monitors, &client).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[3].path, "/ok");
+        assert!(decoded_body(&hits[3].body).contains("back online"));
+        assert_eq!(pushover_hits(&mock), 1);
+        {
+            let states = monitors.lock().unwrap();
+            assert_eq!(states["poop"].phase, Phase::Healthy);
+            assert!(states["poop"].recovery_pending.is_none());
+        }
+
+        // Nothing more is owed.
+        expire_recovery_backoff(&monitors);
+        poll_staleness(&fixed, &watcher, &monitors, &client).await;
+        assert_eq!(hits_of(&mock).len(), 4);
+    }
+
+    #[actix_web::test]
+    async fn stale_monitor_with_pending_recovery_gets_outage_not_recovery() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = outage_monitors();
+        let notify = sample_notify(None, Some(sample_ntfy(&server, "fail")));
+        let app = two_monitor_app!(notify, Arc::clone(&monitors));
+        aw_test::call_service(&app, poop_beat().to_request()).await;
+        {
+            let mut states = monitors.lock().unwrap();
+            let mon = states.get_mut("poop").unwrap();
+            assert!(mon.recovery_pending.is_some());
+            // The service went quiet again past the 90s timeout.
+            mon.last_seen = Instant::now() - Duration::from_secs(200);
+            mon.epoch = mon.last_seen;
+        }
+        expire_recovery_backoff(&monitors);
+        let working = sample_notify(None, Some(sample_ntfy(&server, "alerts")));
+        poll_staleness(&working, &two_monitor_watcher(), &monitors, &test_client()).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 2);
+        assert!(decoded_body(&hits[1].body).contains("offline"));
+        let states = monitors.lock().unwrap();
+        assert_eq!(states["poop"].phase, Phase::Outage);
+        assert!(states["poop"].recovery_pending.is_none());
+        assert!(states["poop"].last_alert.is_some());
+    }
+
+    #[actix_web::test]
+    async fn fail_signal_with_fresh_heartbeat_is_not_retried_as_recovery() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let notify = sample_notify(None, Some(sample_ntfy(&server, "alerts")));
+        let monitors = new_monitors(&two_monitor_watcher());
+        let app = two_monitor_app!(notify.clone(), Arc::clone(&monitors));
+        let resp = aw_test::call_service(
+            &app,
+            aw_test::TestRequest::post()
+                .uri("/heartbeat/poop/fail")
+                .insert_header(bearer("REPLACE_ME"))
+                .to_request(),
+        )
+        .await;
+        assert!(resp.status().is_success());
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
+        poll_staleness(&notify, &two_monitor_watcher(), &monitors, &test_client()).await;
+        assert_eq!(hits_of(&mock).len(), 1, "no recovery without a heartbeat");
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
     }
 }
