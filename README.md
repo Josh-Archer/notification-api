@@ -54,7 +54,7 @@ MONITOR_CLEANARR_RECOVERY_MESSAGE="Cleanarr is back"
 - Names are case-insensitive and `-` equals `_` (`cleanarr-job` is `MONITOR_CLEANARR_JOB_*`). Allowed characters are letters, digits, `_` and `-`.
 - Blank `HEARTBEAT_TIMEOUT_SECS`/`DEBOUNCE_SECS` use the defaults. Every timeout and debounce (global, `MONITOR_<NAME>_*` or `MONITORS_JSON`) must be at least `1`. The process exits at startup on `0`, which would otherwise flap outage/recovery on every heartbeat or re-send the outage alert on every check.
 - A monitor that does not set a timeout or debounce inherits `HEARTBEAT_TIMEOUT_SECS` / `DEBOUNCE_SECS`. Its default messages name the monitor.
-- Each request needs `Authorization: Bearer <secret>`: the monitor's own `secret` if set, otherwise `HEARTBEAT_SECRET`.
+- Each request needs `Authorization: Bearer <secret>` (scheme name is case-insensitive): the monitor's own `secret` if set, otherwise `HEARTBEAT_SECRET`.
 - A wrong or missing secret returns `401`, checked before the name is looked up, so unauthenticated callers cannot probe for names. With a valid default secret, an unknown name returns `404`; monitors are never created on demand.
 - `/fail` does not touch the last-heartbeat time. The next successful ping on that monitor sends its recovery message. It returns `502` if no alert could be delivered. `/fail` is POST only (GET matches no route and returns `404`). It shares the monitor's `DEBOUNCE_SECS` window: a repeat inside the window of the last outage alert is not sent and returns `202 suppressed`. A failed delivery does not start the window, and a recovery heartbeat clears it.
 
