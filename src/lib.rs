@@ -131,11 +131,23 @@ fn validate_ntfy_topic(topic: &str) -> Result<(), String> {
     ))
 }
 
+/// Like [`env_non_empty`], but trims surrounding whitespace and treats a
+/// whitespace-only value as unset. Secrets mounted from files or created with
+/// `echo` usually carry a trailing newline, which would otherwise be sent
+/// verbatim to the notification APIs.
+fn env_trimmed(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl NotifyConfig {
     /// Load from environment variables.
     ///
-    /// Empty values are treated as unset so a container can ship blank
-    /// `PUSHOVER_*` defaults and still start on ntfy alone.
+    /// Values are trimmed, and empty or whitespace-only values are treated as
+    /// unset so a container can ship blank `PUSHOVER_*` defaults and still
+    /// start on ntfy alone.
     ///
     /// - Pushover: `PUSHOVER_TOKEN` + `PUSHOVER_USER` (both required to enable).
     ///   Optional `PUSHOVER_URL` (default `https://api.pushover.net/1/messages.json`),
@@ -144,12 +156,9 @@ impl NotifyConfig {
     /// - ntfy: `NTFY_TOPIC` (required to enable). Optional `NTFY_SERVER`
     ///   (default `https://ntfy.sh`) and `NTFY_TOKEN`.
     pub fn from_env() -> Result<Self, String> {
-        let pushover = match (
-            env_non_empty("PUSHOVER_TOKEN"),
-            env_non_empty("PUSHOVER_USER"),
-        ) {
+        let pushover = match (env_trimmed("PUSHOVER_TOKEN"), env_trimmed("PUSHOVER_USER")) {
             (Some(token), Some(user)) => {
-                let priority = match env_non_empty("PUSHOVER_PRIORITY") {
+                let priority = match env_trimmed("PUSHOVER_PRIORITY") {
                     Some(val) => match val.parse::<i32>() {
                         Ok(p) if (-2..=2).contains(&p) => Some(p),
                         Ok(_) => return Err("PUSHOVER_PRIORITY must be between -2 and 2".into()),
@@ -157,7 +166,7 @@ impl NotifyConfig {
                     },
                     None => None,
                 };
-                let retry = env_non_empty("PUSHOVER_RETRY")
+                let retry = env_trimmed("PUSHOVER_RETRY")
                     .map(|value| {
                         value
                             .parse::<u64>()
@@ -166,7 +175,7 @@ impl NotifyConfig {
                     .transpose()?
                     .unwrap_or(DEFAULT_PUSHOVER_RETRY)
                     .clamp(30, MAX_PUSHOVER_EXPIRE);
-                let expire = env_non_empty("PUSHOVER_EXPIRE")
+                let expire = env_trimmed("PUSHOVER_EXPIRE")
                     .map(|value| {
                         value
                             .parse::<u64>()
@@ -179,14 +188,14 @@ impl NotifyConfig {
                 Some(PushoverConfig {
                     token,
                     user,
-                    url: env_non_empty("PUSHOVER_URL")
+                    url: env_trimmed("PUSHOVER_URL")
                         .unwrap_or_else(|| DEFAULT_PUSHOVER_URL.to_string()),
-                    title: env_non_empty("PUSHOVER_TITLE"),
+                    title: env_trimmed("PUSHOVER_TITLE"),
                     priority,
                     retry,
                     expire,
-                    sound: env_non_empty("PUSHOVER_SOUND"),
-                    device: env_non_empty("PUSHOVER_DEVICE"),
+                    sound: env_trimmed("PUSHOVER_SOUND"),
+                    device: env_trimmed("PUSHOVER_DEVICE"),
                 })
             }
             (None, None) => None,
@@ -197,13 +206,13 @@ impl NotifyConfig {
             }
         };
 
-        let ntfy = match env_non_empty("NTFY_TOPIC") {
+        let ntfy = match env_trimmed("NTFY_TOPIC") {
             Some(topic) => {
-                let server = env_non_empty("NTFY_SERVER")
+                let server = env_trimmed("NTFY_SERVER")
                     .unwrap_or_else(|| DEFAULT_NTFY_SERVER.to_string())
                     .trim_end_matches('/')
                     .to_string();
-                let token = env_non_empty("NTFY_TOKEN");
+                let token = env_trimmed("NTFY_TOKEN");
                 Some(NtfyConfig {
                     server,
                     topic,
@@ -286,11 +295,19 @@ impl WatcherConfig {
     }
 }
 
-fn port_from_env() -> u16 {
-    match env_non_empty("PORT") {
-        Some(value) => value.parse().expect("PORT must be a number"),
+/// Listening port from `PORT` (blank = default 3000, valid range 1..=65535).
+pub fn port_from_env() -> Result<u16, String> {
+    let port = match env_non_empty("PORT").filter(|value| !value.trim().is_empty()) {
         None => DEFAULT_PORT,
+        Some(value) => value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "PORT must be a number between 1 and 65535".to_string())?,
+    };
+    if port == 0 {
+        return Err("PORT must be a number between 1 and 65535".into());
     }
+    Ok(port)
 }
 
 fn heartbeat_secret_from_env() -> Result<String, String> {
@@ -634,6 +651,11 @@ struct MonitorState {
     outage_delivered: Delivered,
     /// When the last incomplete outage delivery attempt finished (memory only).
     last_failed_attempt: Option<Instant>,
+    /// `Some` while a recovery alert is owed after an incomplete delivery: the
+    /// backends that already accepted it (memory only).
+    recovery_pending: Option<Delivered>,
+    /// When the last incomplete recovery delivery attempt finished (memory only).
+    last_failed_recovery: Option<Instant>,
 }
 
 impl MonitorState {
@@ -646,6 +668,8 @@ impl MonitorState {
             epoch,
             outage_delivered: Delivered::default(),
             last_failed_attempt: None,
+            recovery_pending: None,
+            last_failed_recovery: None,
         }
     }
 
@@ -668,6 +692,8 @@ impl MonitorState {
             epoch: last_seen,
             outage_delivered: Delivered::default(),
             last_failed_attempt: None,
+            recovery_pending: None,
+            last_failed_recovery: None,
         }
     }
 
@@ -700,7 +726,36 @@ impl MonitorState {
             self.last_alert = Some(Instant::now());
             self.outage_delivered = Delivered::default();
             self.last_failed_attempt = None;
+            self.clear_pending_recovery();
         }
+    }
+
+    /// Forget an owed recovery alert (it was delivered, or a newer outage
+    /// alert supersedes it).
+    fn clear_pending_recovery(&mut self) {
+        self.recovery_pending = None;
+        self.last_failed_recovery = None;
+    }
+
+    /// Record the outcome of a recovery alert attempt. `delivered` already
+    /// includes the backends that accepted it on earlier attempts.
+    ///
+    /// When some backend has not accepted it, the monitor goes back to
+    /// `Outage` and remembers who already has it, so the next heartbeat or
+    /// watcher retry only targets the rest. Returns whether it is complete.
+    fn record_recovery_result(&mut self, delivered: Delivered, config: &NotifyConfig) -> bool {
+        if delivered.complete(config) {
+            self.clear_pending_recovery();
+            return true;
+        }
+        // An outage alert sent while this recovery was in flight (e.g. `/fail`)
+        // is newer news than the recovery; do not resurrect it.
+        if self.last_alert.is_none() {
+            self.phase = Phase::Outage;
+            self.recovery_pending = Some(delivered);
+            self.last_failed_recovery = Some(Instant::now());
+        }
+        false
     }
 
     /// Record incoming heartbeat: updates last_seen, clears last_alert, and transitions phase.
@@ -756,6 +811,23 @@ pub async fn healthz(
 /// Longest `/fail` body used as the alert message, in characters.
 const MAX_FAIL_MESSAGE_CHARS: usize = 500;
 
+/// Extract the credentials from an `Authorization: Bearer <token>` value.
+///
+/// RFC 9110 11.1: the auth-scheme is case-insensitive, and 11.4 allows one or
+/// more spaces before the credentials. Anything else (other schemes, missing
+/// or empty token, extra words) yields `None`.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim_start_matches(' ').trim_end();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(token)
+}
+
 /// Check the bearer secret, then resolve the path name to its configuration.
 ///
 /// Authentication comes first so an unauthenticated caller cannot tell
@@ -778,7 +850,7 @@ fn authorize<'a>(
         .headers()
         .get(actix_web::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(bearer_token)
         .is_some_and(|token| bool::from(token.as_bytes().ct_eq(secret.as_bytes())));
     if !authorized {
         return Err(HttpResponse::Unauthorized().finish());
@@ -801,7 +873,7 @@ async fn heartbeat(
         Err(response) => return response,
     };
 
-    let alert = {
+    let (alert, recovery_already) = {
         let mut states = monitors.lock().unwrap();
         let Some(mon) = states.get_mut(&name) else {
             return HttpResponse::NotFound().finish();
@@ -811,6 +883,7 @@ async fn heartbeat(
         let prev_secs = mon.secs_since_epoch(mon.last_seen);
         let in_outage = mon.phase == Phase::Outage;
         let decision = evaluate_heartbeat(now_secs, prev_secs, in_outage, config.timeout_secs);
+        let recovery_already = mon.recovery_pending.unwrap_or_default();
         let alert = mon.record_heartbeat();
 
         match decision {
@@ -830,21 +903,25 @@ async fn heartbeat(
             }
         }
         persist_monitors(&watcher, &states);
-        alert
+        (alert, recovery_already)
     };
 
     if alert == Alert::Recovery {
         info!("[{name}] Heartbeat resumed after outage; sending recovery alert.");
-        if !send_alert(client.get_ref(), cfg.get_ref(), &config.recovery_message).await {
-            warn!("[{name}] Failed to send recovery alert; keeping outage state so the next heartbeat retries");
-            let mut states = monitors.lock().unwrap();
-            if let Some(mon) = states.get_mut(&name) {
-                if mon.phase == Phase::Healthy {
-                    mon.phase = Phase::Outage;
-                }
+        let delivered = deliver(
+            client.get_ref(),
+            cfg.get_ref(),
+            &config.recovery_message,
+            recovery_already,
+        )
+        .await;
+        let mut states = monitors.lock().unwrap();
+        if let Some(mon) = states.get_mut(&name) {
+            if !mon.record_recovery_result(delivered, cfg.get_ref()) {
+                warn!("[{name}] Recovery alert did not reach every backend; keeping outage state so it is retried");
             }
-            persist_monitors(&watcher, &states);
         }
+        persist_monitors(&watcher, &states);
     }
 
     HttpResponse::Ok().body("OK")
@@ -984,6 +1061,9 @@ async fn poll_monitor(
     monitors: &Monitors,
     client: &Client,
 ) {
+    if retry_pending_recovery(name, config, notify, state_path, monitors, client).await {
+        return;
+    }
     let (decision, already_delivered, seen_at) = {
         let states = monitors.lock().unwrap();
         let Some(mon) = states.get(name) else {
@@ -1047,6 +1127,8 @@ async fn poll_monitor(
             let sent = delivered.complete(notify);
             let mut states = monitors.lock().unwrap();
             if let Some(mon) = states.get_mut(name) {
+                // A new outage alert supersedes any recovery still owed.
+                mon.clear_pending_recovery();
                 mon.record_outage_result(sent);
                 if !sent {
                     // Remember who already has it, and wait before retrying the rest.
@@ -1065,6 +1147,54 @@ async fn poll_monitor(
             }
         }
     }
+}
+
+/// Retry a recovery alert that an earlier heartbeat could not deliver to every
+/// backend, so a long-interval monitor does not wait for its next ping.
+///
+/// Only runs while heartbeats are still fresh (a stale monitor gets a new
+/// outage alert instead), at most once per `min(debounce_secs, 60)` seconds,
+/// and only to backends that have not accepted it. Returns `true` when an
+/// attempt was made this pass.
+async fn retry_pending_recovery(
+    name: &str,
+    config: &MonitorConfig,
+    notify: &NotifyConfig,
+    state_path: Option<&std::path::Path>,
+    monitors: &Monitors,
+    client: &Client,
+) -> bool {
+    let already = {
+        let mut states = monitors.lock().unwrap();
+        let Some(mon) = states.get_mut(name) else {
+            return false;
+        };
+        let Some(already) = mon.recovery_pending else {
+            return false;
+        };
+        let retry_after = Duration::from_secs(config.debounce_secs.min(MAX_RETRY_BACKOFF_SECS));
+        let fresh = mon.last_seen.elapsed().as_secs() <= config.timeout_secs;
+        let backed_off = mon
+            .last_failed_recovery
+            .is_none_or(|at| at.elapsed() >= retry_after);
+        if mon.phase != Phase::Outage || mon.last_alert.is_some() || !fresh || !backed_off {
+            return false;
+        }
+        // Claim it so a heartbeat arriving during the send does not send it too.
+        mon.phase = Phase::Healthy;
+        already
+    };
+
+    info!("[{name}] Retrying recovery alert that did not reach every backend.");
+    let delivered = deliver(client, notify, &config.recovery_message, already).await;
+    let mut states = monitors.lock().unwrap();
+    if let Some(mon) = states.get_mut(name) {
+        if !mon.record_recovery_result(delivered, notify) {
+            warn!("[{name}] Recovery alert retry still incomplete; will retry");
+        }
+    }
+    persist_monitors_to(state_path, &states);
+    true
 }
 
 fn spawn_staleness_watcher(
@@ -1117,6 +1247,8 @@ pub fn http_timeout_from_env() -> Result<Duration, String> {
 /// This is the process the Dockerfile runs.
 pub async fn run(notify: NotifyConfig, watcher: WatcherConfig) -> std::io::Result<()> {
     let heartbeat_secret = heartbeat_secret_from_env().expect("invalid heartbeat configuration");
+    let port = port_from_env()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let monitors = new_monitors(&watcher);
     let timeout = http_timeout_from_env().unwrap_or_else(|err| panic!("{err}"));
     let client = http_client_builder()
@@ -1144,7 +1276,6 @@ pub async fn run(notify: NotifyConfig, watcher: WatcherConfig) -> std::io::Resul
         client.clone(),
     );
 
-    let port = port_from_env();
     info!("Listening on 0.0.0.0:{}", port);
     HttpServer::new(move || {
         create_app(
@@ -1549,6 +1680,109 @@ mod tests {
         assert_eq!(ntfy.topic, "mytopic");
         assert_eq!(ntfy.server, "https://ntfy.example.com");
         assert_eq!(ntfy.token.as_deref(), Some("REPLACE_ME"));
+    }
+
+    #[test]
+    fn notify_config_from_env_trims_backend_values() {
+        // Secrets created with `echo` or mounted from files keep a trailing
+        // newline; it used to be posted verbatim to Pushover and broke ntfy.
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        std::env::set_var("PUSHOVER_TOKEN", "tok123\n");
+        std::env::set_var("PUSHOVER_USER", "  user456 \r\n");
+        std::env::set_var("PUSHOVER_URL", " http://127.0.0.1:9/messages.json\n");
+        std::env::set_var("PUSHOVER_TITLE", " Home \n");
+        std::env::set_var("PUSHOVER_PRIORITY", " 1\n");
+        std::env::set_var("PUSHOVER_RETRY", " 45 ");
+        std::env::set_var("PUSHOVER_EXPIRE", "120\n");
+        std::env::set_var("PUSHOVER_SOUND", " siren\n");
+        std::env::set_var("PUSHOVER_DEVICE", "phone\n");
+        std::env::set_var("NTFY_TOPIC", "alerts\n");
+        std::env::set_var("NTFY_SERVER", " https://ntfy.example.com/ \n");
+        std::env::set_var("NTFY_TOKEN", "ntfytok\n");
+
+        let cfg = NotifyConfig::from_env().expect("should load");
+        let pushover = cfg.pushover.expect("pushover enabled");
+        assert_eq!(pushover.token, "tok123");
+        assert_eq!(pushover.user, "user456");
+        assert_eq!(pushover.url, "http://127.0.0.1:9/messages.json");
+        assert_eq!(pushover.title.as_deref(), Some("Home"));
+        assert_eq!(pushover.priority, Some(1));
+        assert_eq!(pushover.retry, 45);
+        assert_eq!(pushover.expire, 120);
+        assert_eq!(pushover.sound.as_deref(), Some("siren"));
+        assert_eq!(pushover.device.as_deref(), Some("phone"));
+        let ntfy = cfg.ntfy.expect("ntfy enabled");
+        assert_eq!(ntfy.topic, "alerts");
+        assert_eq!(ntfy.server, "https://ntfy.example.com");
+        assert_eq!(ntfy.token.as_deref(), Some("ntfytok"));
+    }
+
+    #[test]
+    fn notify_config_from_env_whitespace_only_values_are_unset() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+        // Whitespace-only ntfy topic must not enable ntfy with a blank topic.
+        std::env::set_var("PUSHOVER_TOKEN", "tok");
+        std::env::set_var("PUSHOVER_USER", "usr");
+        std::env::set_var("PUSHOVER_TITLE", "  ");
+        std::env::set_var("PUSHOVER_PRIORITY", " \n");
+        std::env::set_var("NTFY_TOPIC", " \n");
+        std::env::set_var("NTFY_TOKEN", " ");
+        let cfg = NotifyConfig::from_env().expect("should load");
+        assert_eq!(cfg.backend_names(), vec!["pushover"]);
+        let pushover = cfg.pushover.expect("pushover enabled");
+        assert_eq!(pushover.title, None);
+        assert_eq!(pushover.priority, None);
+
+        // Whitespace-only Pushover credentials count as unset: ntfy-only works ...
+        std::env::set_var("PUSHOVER_TOKEN", "  ");
+        std::env::set_var("PUSHOVER_USER", "\n");
+        std::env::set_var("NTFY_TOPIC", "alerts");
+        let cfg = NotifyConfig::from_env().expect("should load");
+        assert_eq!(cfg.backend_names(), vec!["ntfy"]);
+        assert_eq!(cfg.ntfy.unwrap().token, None);
+
+        // ... and a half-blank pair is still the partial-config error.
+        std::env::set_var("PUSHOVER_TOKEN", "tok");
+        assert!(NotifyConfig::from_env()
+            .unwrap_err()
+            .contains("Both PUSHOVER_TOKEN and PUSHOVER_USER"));
+
+        // Everything blank is still "no backend".
+        std::env::set_var("PUSHOVER_TOKEN", " ");
+        std::env::set_var("NTFY_TOPIC", "\t");
+        assert!(NotifyConfig::from_env()
+            .unwrap_err()
+            .contains("At least one notification backend"));
+    }
+
+    #[actix_web::test]
+    async fn send_alert_delivers_with_newline_terminated_env_credentials() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let notify = {
+            let _lock = env_lock();
+            let _clean = EnvGuard::enter();
+            std::env::set_var("PUSHOVER_TOKEN", "tok123\n");
+            std::env::set_var("PUSHOVER_USER", "user456\n");
+            std::env::set_var("PUSHOVER_URL", format!("{server}/pushover\n"));
+            std::env::set_var("NTFY_SERVER", format!("{server}\n"));
+            std::env::set_var("NTFY_TOPIC", "alerts\n");
+            std::env::set_var("NTFY_TOKEN", "ntfytok\n");
+            NotifyConfig::from_env().expect("should load")
+        };
+        assert!(send_alert(&test_client(), &notify, "synthetic-alert").await);
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "/pushover");
+        assert!(
+            hits[0].body.contains("token=tok123&user=user456&"),
+            "{}",
+            hits[0].body
+        );
+        assert_eq!(hits[1].path, "/alerts");
+        assert_eq!(hits[1].auth.as_deref(), Some("Bearer ntfytok"));
     }
 
     #[test]
@@ -2569,6 +2803,64 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn heartbeat_bearer_scheme_is_case_insensitive() {
+        // RFC 9110 11.1: the auth-scheme is case-insensitive; 11.4 allows 1*SP.
+        let notify = sample_notify(None, None);
+        let monitor = test_monitors();
+        let app = shipped_app!(notify, monitor, "trimmed-secret");
+
+        for authorization in [
+            "Bearer trimmed-secret",
+            "bearer trimmed-secret",
+            "BEARER trimmed-secret",
+            "bEaReR trimmed-secret",
+            "Bearer  trimmed-secret",
+        ] {
+            let response = aw_test::call_service(
+                &app,
+                aw_test::TestRequest::get()
+                    .uri("/heartbeat/poop")
+                    .insert_header((actix_web::http::header::AUTHORIZATION, authorization))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{authorization:?}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn heartbeat_rejects_malformed_or_foreign_authorization() {
+        let notify = sample_notify(None, None);
+        let monitor = test_monitors();
+        let app = shipped_app!(notify, monitor, "trimmed-secret");
+
+        for authorization in [
+            "trimmed-secret",
+            "Bearer",
+            "Bearer ",
+            "Bearertrimmed-secret",
+            "Basic trimmed-secret",
+            "Bearers trimmed-secret",
+            "bearer wrong-secret",
+            "Bearer trimmed-secret extra",
+        ] {
+            let response = aw_test::call_service(
+                &app,
+                aw_test::TestRequest::get()
+                    .uri("/heartbeat/poop")
+                    .insert_header((actix_web::http::header::AUTHORIZATION, authorization))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{authorization:?}"
+            );
+        }
+    }
+
+    #[actix_web::test]
     async fn heartbeat_accepts_correct_secret() {
         let notify = sample_notify(None, None);
         let monitor = test_monitors();
@@ -3020,6 +3312,32 @@ mod tests {
             .contains("must be a number"));
     }
 
+    #[test]
+    fn port_from_env_trims_defaults_blank_and_validates_range() {
+        let _lock = env_lock();
+        let _clean = EnvGuard::enter();
+
+        assert_eq!(port_from_env().unwrap(), 3000);
+
+        std::env::set_var("PORT", "");
+        assert_eq!(port_from_env().unwrap(), 3000);
+
+        std::env::set_var("PORT", "   \t\n ");
+        assert_eq!(port_from_env().unwrap(), 3000);
+
+        std::env::set_var("PORT", " 8080 ");
+        assert_eq!(port_from_env().unwrap(), 8080);
+
+        for bad in ["abc", "0", "70000"] {
+            std::env::set_var("PORT", bad);
+            let err = port_from_env().unwrap_err();
+            assert!(
+                err.contains("1 and 65535"),
+                "expected range error for PORT={bad:?}, got: {err}"
+            );
+        }
+    }
+
     #[actix_web::test]
     async fn hung_backend_times_out_instead_of_blocking_fail_signal() {
         let mock = spawn_mock().await;
@@ -3140,5 +3458,180 @@ mod tests {
         let hits = hits_of(&mock);
         assert_eq!(hits.len(), 2, "poop is debounced; backup alerts");
         assert!(hits[1].body.starts_with("BACKUP_DOWN"));
+    }
+    /// `poop` in `Outage` with an old heartbeat, plus an app on Pushover (ok) + ntfy (`ntfy_topic`).
+    fn outage_monitors() -> Arc<Monitors> {
+        let monitors = new_monitors(&two_monitor_watcher());
+        {
+            let mut states = monitors.lock().unwrap();
+            let mon = states.get_mut("poop").unwrap();
+            age_heartbeat(mon, Duration::from_secs(200));
+            mon.phase = Phase::Outage;
+        }
+        monitors
+    }
+
+    fn poop_beat() -> aw_test::TestRequest {
+        aw_test::TestRequest::get()
+            .uri("/heartbeat/poop")
+            .insert_header(bearer("REPLACE_ME"))
+    }
+
+    fn pushover_hits(mock: &MockServer) -> usize {
+        hits_of(mock)
+            .iter()
+            .filter(|hit| hit.path == "/pushover")
+            .count()
+    }
+
+    fn expire_recovery_backoff(monitors: &Monitors) {
+        let mut states = monitors.lock().unwrap();
+        let mon = states.get_mut("poop").unwrap();
+        mon.last_failed_recovery =
+            Some(Instant::now() - Duration::from_secs(MAX_RETRY_BACKOFF_SECS + 1));
+    }
+
+    #[actix_web::test]
+    async fn partial_recovery_failure_does_not_repeat_on_healthy_backend() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = outage_monitors();
+        let pushover = sample_pushover(&format!("{server}/pushover"));
+        let broken = two_monitor_app!(
+            sample_notify(Some(pushover.clone()), Some(sample_ntfy(&server, "fail"))),
+            Arc::clone(&monitors)
+        );
+        for _ in 0..3 {
+            assert!(aw_test::call_service(&broken, poop_beat().to_request())
+                .await
+                .status()
+                .is_success());
+        }
+        assert_eq!(pushover_hits(&mock), 1, "Pushover gets the recovery once");
+        assert_eq!(
+            hits_of(&mock).iter().filter(|h| h.path == "/fail").count(),
+            3,
+            "the failing backend is retried on each heartbeat"
+        );
+        {
+            let states = monitors.lock().unwrap();
+            let mon = &states["poop"];
+            assert_eq!(mon.phase, Phase::Outage);
+            assert!(mon.recovery_pending.is_some_and(|d| d.pushover && !d.ntfy));
+        }
+
+        // ntfy is fixed: only it receives the recovery, and the monitor is healthy.
+        let fixed = two_monitor_app!(
+            sample_notify(Some(pushover), Some(sample_ntfy(&server, "ok"))),
+            Arc::clone(&monitors)
+        );
+        assert!(aw_test::call_service(&fixed, poop_beat().to_request())
+            .await
+            .status()
+            .is_success());
+        let hits = hits_of(&mock);
+        assert_eq!(hits.last().unwrap().path, "/ok");
+        assert!(decoded_body(&hits.last().unwrap().body).contains("back online"));
+        assert_eq!(pushover_hits(&mock), 1);
+        let states = monitors.lock().unwrap();
+        assert_eq!(states["poop"].phase, Phase::Healthy);
+        assert!(states["poop"].recovery_pending.is_none());
+        assert!(states["poop"].last_failed_recovery.is_none());
+    }
+
+    #[actix_web::test]
+    async fn watcher_retries_pending_recovery_after_backoff_on_failed_backend_only() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = outage_monitors();
+        let watcher = two_monitor_watcher();
+        let client = test_client();
+        let pushover = sample_pushover(&format!("{server}/pushover"));
+        let broken = sample_notify(Some(pushover.clone()), Some(sample_ntfy(&server, "fail")));
+        let app = two_monitor_app!(broken.clone(), Arc::clone(&monitors));
+        aw_test::call_service(&app, poop_beat().to_request()).await;
+        assert_eq!(hits_of(&mock).len(), 2);
+
+        // Inside the backoff: the watcher does not retry.
+        poll_staleness(&broken, &watcher, &monitors, &client).await;
+        assert_eq!(hits_of(&mock).len(), 2);
+
+        // After the backoff, still broken: only ntfy is retried.
+        expire_recovery_backoff(&monitors);
+        poll_staleness(&broken, &watcher, &monitors, &client).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2].path, "/fail");
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
+
+        // Fixed: the watcher completes the recovery without another heartbeat.
+        let fixed = sample_notify(Some(pushover), Some(sample_ntfy(&server, "ok")));
+        expire_recovery_backoff(&monitors);
+        poll_staleness(&fixed, &watcher, &monitors, &client).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[3].path, "/ok");
+        assert!(decoded_body(&hits[3].body).contains("back online"));
+        assert_eq!(pushover_hits(&mock), 1);
+        {
+            let states = monitors.lock().unwrap();
+            assert_eq!(states["poop"].phase, Phase::Healthy);
+            assert!(states["poop"].recovery_pending.is_none());
+        }
+
+        // Nothing more is owed.
+        expire_recovery_backoff(&monitors);
+        poll_staleness(&fixed, &watcher, &monitors, &client).await;
+        assert_eq!(hits_of(&mock).len(), 4);
+    }
+
+    #[actix_web::test]
+    async fn stale_monitor_with_pending_recovery_gets_outage_not_recovery() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let monitors = outage_monitors();
+        let notify = sample_notify(None, Some(sample_ntfy(&server, "fail")));
+        let app = two_monitor_app!(notify, Arc::clone(&monitors));
+        aw_test::call_service(&app, poop_beat().to_request()).await;
+        {
+            let mut states = monitors.lock().unwrap();
+            let mon = states.get_mut("poop").unwrap();
+            assert!(mon.recovery_pending.is_some());
+            // The service went quiet again past the 90s timeout.
+            mon.last_seen = Instant::now() - Duration::from_secs(200);
+            mon.epoch = mon.last_seen;
+        }
+        expire_recovery_backoff(&monitors);
+        let working = sample_notify(None, Some(sample_ntfy(&server, "alerts")));
+        poll_staleness(&working, &two_monitor_watcher(), &monitors, &test_client()).await;
+        let hits = hits_of(&mock);
+        assert_eq!(hits.len(), 2);
+        assert!(decoded_body(&hits[1].body).contains("offline"));
+        let states = monitors.lock().unwrap();
+        assert_eq!(states["poop"].phase, Phase::Outage);
+        assert!(states["poop"].recovery_pending.is_none());
+        assert!(states["poop"].last_alert.is_some());
+    }
+
+    #[actix_web::test]
+    async fn fail_signal_with_fresh_heartbeat_is_not_retried_as_recovery() {
+        let mock = spawn_mock().await;
+        let server = format!("http://127.0.0.1:{}", mock.port);
+        let notify = sample_notify(None, Some(sample_ntfy(&server, "alerts")));
+        let monitors = new_monitors(&two_monitor_watcher());
+        let app = two_monitor_app!(notify.clone(), Arc::clone(&monitors));
+        let resp = aw_test::call_service(
+            &app,
+            aw_test::TestRequest::post()
+                .uri("/heartbeat/poop/fail")
+                .insert_header(bearer("REPLACE_ME"))
+                .to_request(),
+        )
+        .await;
+        assert!(resp.status().is_success());
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
+        poll_staleness(&notify, &two_monitor_watcher(), &monitors, &test_client()).await;
+        assert_eq!(hits_of(&mock).len(), 1, "no recovery without a heartbeat");
+        assert_eq!(monitors.lock().unwrap()["poop"].phase, Phase::Outage);
     }
 }

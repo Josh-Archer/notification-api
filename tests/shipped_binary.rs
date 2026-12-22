@@ -29,6 +29,7 @@ const CONFIG_KEYS: &[&str] = &[
     "PORT",
     "MONITORS_JSON",
     "MONITOR_BACKUP_SECRET",
+    "MONITOR_BACKUP_DEBOUNCE_SECS",
 ];
 
 struct Running {
@@ -349,6 +350,56 @@ fn shipped_binary_exits_when_a_monitor_secret_is_blank() {
     assert!(
         stderr.contains("MONITOR_BACKUP_SECRET is blank"),
         "stderr: {stderr}"
+    );
+}
+
+fn assert_exits_with(extra: &[(&'static str, &str)], expected: &str) {
+    let port = free_port();
+    let mut env = base_env(port);
+    env.push(("NTFY_TOPIC", "alerts".into()));
+    for (key, value) in extra {
+        env.retain(|(k, _)| k != key);
+        env.push((key, (*value).to_string()));
+    }
+    let owned: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut running = spawn_binary(&owned);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = try_exit(&mut running.child) {
+            break status;
+        }
+        if Instant::now() > deadline {
+            panic!("binary kept running with {extra:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = running.stderr_text();
+    assert!(
+        !status.success(),
+        "expected non-zero exit, stderr: {stderr}"
+    );
+    assert!(stderr.contains(expected), "stderr: {stderr}");
+}
+
+#[test]
+fn shipped_binary_exits_when_a_timeout_or_debounce_is_zero() {
+    // Zero would flap outage/recovery on every heartbeat or re-alert every check.
+    assert_exits_with(
+        &[("HEARTBEAT_TIMEOUT_SECS", "0")],
+        "HEARTBEAT_TIMEOUT_SECS must be at least 1",
+    );
+    assert_exits_with(
+        &[("DEBOUNCE_SECS", "0")],
+        "DEBOUNCE_SECS must be at least 1",
+    );
+    assert_exits_with(
+        &[("MONITOR_BACKUP_DEBOUNCE_SECS", "0")],
+        "MONITOR_BACKUP_DEBOUNCE_SECS must be at least 1",
+    );
+    assert_exits_with(
+        &[("MONITORS_JSON", r#"{"backup":{"timeout_secs":0}}"#)],
+        "MONITORS_JSON timeout_secs for 'backup' must be at least 1",
     );
 }
 
