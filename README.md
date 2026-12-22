@@ -129,15 +129,15 @@ Now, every time you push, lefthook will bump the minor version and amend your co
 |----------|----------|---------|-------------|
 | `PUSHOVER_TOKEN` | with `PUSHOVER_USER`, unless ntfy is set | — | Pushover application token. Blank is ignored |
 | `PUSHOVER_USER` | with `PUSHOVER_TOKEN`, unless ntfy is set | — | Pushover user/group key. Blank is ignored |
-| `PUSHOVER_URL` | no | `https://api.pushover.net/1/messages.json` | Pushover messages endpoint. Point this at a local fixture in tests. |
+| `PUSHOVER_URL` | no | `https://api.pushover.net/1/messages.json` | Pushover messages endpoint. Point this at a local fixture in tests. Must be an absolute `http`/`https` URL; anything else fails startup |
 | `PUSHOVER_TITLE` | no | — | Optional Pushover notification title |
 | `PUSHOVER_PRIORITY` | no | — | Optional Pushover notification priority (-2 to 2); values outside this range fail startup |
 | `PUSHOVER_RETRY` | no | `60` | Emergency priority retry interval in seconds; sent only with priority `2` and clamped to `30..=10800` |
 | `PUSHOVER_EXPIRE` | no | `3600` | Emergency priority expiration in seconds; sent only with priority `2`, capped at `10800` and raised to at least retry |
 | `PUSHOVER_SOUND` | no | — | Optional Pushover notification sound |
 | `PUSHOVER_DEVICE` | no | — | Optional Pushover device name |
-| `NTFY_TOPIC` | unless Pushover is set | — | ntfy topic. Enables ntfy, including ntfy-only mode |
-| `NTFY_SERVER` | no | `https://ntfy.sh` | ntfy base URL, no trailing slash required |
+| `NTFY_TOPIC` | unless Pushover is set | — | ntfy topic name only (1-64 letters, digits, `-` or `_`, not the full URL). Enables ntfy, including ntfy-only mode. Invalid names fail startup |
+| `NTFY_SERVER` | no | `https://ntfy.sh` | ntfy base URL (absolute `http`/`https`, a path prefix is fine), no trailing slash required. Invalid URLs fail startup |
 | `NTFY_TOKEN` | no | — | Optional ntfy bearer token |
 | `HEARTBEAT_SECRET` | yes | — | Default secret required as `Authorization: Bearer <secret>` on heartbeat routes (monitors may override with their own secret) |
 | `HEARTBEAT_TIMEOUT_SECS` | no | `90` | Seconds without a heartbeat before outage alert (`poop` monitor; default for the others). Must be at least 1 |
